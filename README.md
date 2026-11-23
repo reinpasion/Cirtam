@@ -1,6 +1,6 @@
 # Cirtam
 
-Cirtam is a Rust-based desktop simulator for linear DC circuits. It aims to grow gradually from a useful foundation for students and hobbyists toward broader electrical engineering use cases. Cirtam should remain practical on modest hardware.
+Cirtam is a circuit simulator built to expand gradually from fundamental circuits toward topics in electrical, electronics, and computer engineering. It currently provides a graphical editor and linear DC operating-point solver for basic circuits. Cirtam aims to run well on modest hardware, with broader professional use cases as a long-term goal.
 
 ## Limitations
 
