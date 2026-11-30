@@ -4,12 +4,14 @@ mod canvas;
 mod canvas_tests;
 mod palette;
 mod resistance;
+mod simulation;
+mod simulation_ui;
 mod telemetry;
 mod wiring;
 
 fn main() -> eframe::Result<()> {
     eframe::run_native(
-        "Cirtam 0.1",
+        concat!("Cirtam ", env!("CARGO_PKG_VERSION")),
         eframe::NativeOptions {
             viewport: eframe::egui::ViewportBuilder::default().with_inner_size([1180.0, 760.0]),
             ..Default::default()

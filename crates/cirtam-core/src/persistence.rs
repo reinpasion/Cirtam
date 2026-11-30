@@ -1,4 +1,4 @@
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, Kind};
 use serde::{Deserialize, Serialize};
 
 pub const CIRTAM_EXTENSION: &str = "crtm";
@@ -12,6 +12,13 @@ struct Document {
 }
 
 pub fn encode(circuit: &Circuit) -> Result<String, String> {
+    if circuit
+        .components
+        .iter()
+        .any(|part| part.kind == Kind::Capacitor)
+    {
+        return Err("Saving circuits with capacitors is planned for Cirtam 0.0.5.".into());
+    }
     circuit.validate()?;
     serde_json::to_string_pretty(&Document {
         format: "cirtam".into(),

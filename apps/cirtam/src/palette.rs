@@ -147,7 +147,10 @@ mod tests {
             suggestions("gnd", true).as_slice(),
             [Action::Place(Kind::Ground)]
         ));
-        assert!(suggestions("capacitor", true).is_empty());
+        assert!(matches!(
+            suggestions("capacitor", true).as_slice(),
+            [Action::Place(Kind::Capacitor)]
+        ));
         assert!(matches!(suggestions("", false).as_slice(), [Action::Stop]));
     }
 }

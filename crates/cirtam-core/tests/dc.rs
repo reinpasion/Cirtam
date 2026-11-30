@@ -103,6 +103,18 @@ fn current_source_drives_resistive_load() {
 }
 
 #[test]
+fn legacy_wire_interiors_connect_component_terminals() {
+    let mut document: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/current-load.crtm")).unwrap();
+    document["circuit"]["wires"][0] = serde_json::json!([[-8, -2], [8, -2]]);
+
+    let circuit = persistence::decode(&document.to_string()).unwrap();
+    let readings = solver::solve(&circuit).unwrap().readings;
+    near(readings[0].voltage, -2.0);
+    near(readings[1].current.unwrap(), 0.002);
+}
+
+#[test]
 fn diagnoses_missing_ground_floating_and_short() {
     let mut circuit = Circuit {
         connections: None,

@@ -12,6 +12,9 @@ impl Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Resistor,
+    // shortcut: Capacitors are editor-only until circuit-file support in 0.0.5.
+    #[serde(skip)]
+    Capacitor,
     Voltage,
     Current,
     Ground,
@@ -20,8 +23,9 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Resistor,
+        Self::Capacitor,
         Self::Voltage,
         Self::Current,
         Self::Ground,
@@ -32,6 +36,7 @@ impl Kind {
     pub fn name(self) -> &'static str {
         match self {
             Self::Resistor => "Resistor",
+            Self::Capacitor => "Capacitor",
             Self::Voltage => "DC voltage source",
             Self::Current => "DC current source",
             Self::Ground => "Ground",
@@ -43,6 +48,7 @@ impl Kind {
     pub fn unit(self) -> Option<&'static str> {
         match self {
             Self::Resistor => Some("Ω"),
+            Self::Capacitor => Some("F"),
             Self::Voltage => Some("V"),
             Self::Current => Some("A"),
             _ => None,
@@ -52,6 +58,7 @@ impl Kind {
     pub fn default_value(self) -> f64 {
         match self {
             Self::Resistor => 1000.0,
+            Self::Capacitor => 1e-5,
             Self::Voltage => 5.0,
             Self::Current => 0.001,
             _ => 0.0,
@@ -65,6 +72,9 @@ impl Kind {
         if self == Self::Resistor && value <= 0.0 {
             return Err("Resistance must be greater than zero.".into());
         }
+        if self == Self::Capacitor && value <= 0.0 {
+            return Err("Capacitance must be greater than zero.".into());
+        }
         if matches!(self, Self::Ground | Self::Ammeter | Self::Voltmeter) && value != 0.0 {
             return Err(
                 "The stored value must be zero. Open Details and click Apply to repair it.".into(),
@@ -75,6 +85,11 @@ impl Kind {
 
     pub fn parse_value(self, input: &str) -> Result<f64, String> {
         let input = input.trim();
+        let input = if self == Self::Capacitor {
+            input.strip_suffix('F').unwrap_or(input).trim_end()
+        } else {
+            input
+        };
         let (number, multiplier) = match input.chars().last() {
             Some('p') => (&input[..input.len() - 1], 1e-12),
             Some('n') => (&input[..input.len() - 1], 1e-9),
@@ -85,11 +100,13 @@ impl Kind {
             Some('G') => (&input[..input.len() - 1], 1e9),
             _ => (input, 1.0),
         };
-        let value = number
-            .trim_end()
-            .parse::<f64>()
-            .map_err(|_| "Enter a number such as 4.7k or 2m.".to_owned())?
-            * multiplier;
+        let value = number.trim_end().parse::<f64>().map_err(|_| {
+            if self == Self::Capacitor {
+                "Enter capacitance in farads, such as 10 µF or 100 nF.".into()
+            } else {
+                "Enter a number such as 4.7k or 2m.".to_owned()
+            }
+        })? * multiplier;
         self.check_value(value)?;
         Ok(value)
     }

@@ -232,6 +232,82 @@ fn placed_component_keeps_preview_orientation() {
 }
 
 #[test]
+fn capacitor_wiring_follows_terminal_identity_through_rotation_move_and_undo() {
+    use eframe::egui::Key;
+
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    for x in [-4, 4] {
+        crate::wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Ground, Point(x + 2, 3)),
+        )
+        .unwrap();
+    }
+    let empty = editor.circuit.clone();
+    editor.tool = Tool::Place {
+        kind: Kind::Capacitor,
+        rotation: 0,
+    };
+    let center = desktop_frame(&ctx, &mut editor, vec![]);
+    desktop_click(&ctx, &mut editor, center);
+    desktop_frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert_eq!(editor.circuit.components[2].kind, Kind::Capacitor);
+    assert_eq!(editor.circuit.components[2].value, 1e-5);
+    let placed = editor.circuit.clone();
+
+    // Wire each capacitor terminal to its own ground symbol.
+    let [first_wire, wired] = [-44.0, 44.0].map(|x| {
+        let terminal = center + vec2(x, 0.0);
+        desktop_click(&ctx, &mut editor, terminal);
+        desktop_click(&ctx, &mut editor, center + vec2(x * 2.0, 66.0));
+        editor.circuit.clone()
+    });
+    let connections = wired.connections.as_ref().unwrap();
+    let terminals = &connections.terminals[2];
+    assert_eq!(connections.wires.len(), 2);
+    for (terminal, wire) in terminals.iter().zip(&connections.wires) {
+        assert!(wire.contains(terminal));
+    }
+
+    desktop_click(&ctx, &mut editor, center);
+    assert!(editor.selection.contains(&Item::Component(2)));
+    desktop_frame(&ctx, &mut editor, vec![key(Key::R, Modifiers::NONE)]);
+    assert_eq!(editor.circuit.components[2].rotation, 1);
+    let rotated = editor.circuit.clone();
+
+    desktop_frame(
+        &ctx,
+        &mut editor,
+        vec![Event::PointerMoved(center), button(center, true)],
+    );
+    let moved = center + vec2(110.0, 22.0);
+    desktop_frame(&ctx, &mut editor, vec![Event::PointerMoved(moved)]);
+    desktop_frame(&ctx, &mut editor, vec![button(moved, false)]);
+    assert_eq!(editor.circuit.components[2].at, Point(5, 1));
+
+    for circuit in [&rotated, &editor.circuit] {
+        circuit.validate_geometry().unwrap();
+        assert_eq!(circuit.connections.as_ref().unwrap(), connections);
+    }
+    for previous in [&rotated, &wired, &first_wire, &placed, &empty] {
+        desktop_frame(&ctx, &mut editor, vec![key(Key::Z, Modifiers::COMMAND)]);
+        desktop_frame(
+            &ctx,
+            &mut editor,
+            vec![Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(&editor.circuit, previous);
+    }
+}
+
+#[test]
 fn scroll_wheel_changes_reported_zoom() {
     let ctx = Context::default();
     let mut editor = Editor::default();

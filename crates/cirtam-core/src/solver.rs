@@ -37,7 +37,21 @@ impl Sets {
     }
 }
 
+pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
+    let index = circuit
+        .components
+        .iter()
+        .position(|part| part.kind == Kind::Capacitor)?;
+    Some(Diagnostic::serious(
+        Some(Location::Component(index)),
+        "Capacitor simulation is planned for a later release. Remove capacitors to run this circuit.",
+    ))
+}
+
 pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
+    if let Some(diagnostic) = unsupported_component(circuit) {
+        return Err(vec![diagnostic]);
+    }
     circuit
         .validate_geometry()
         .map_err(|error| vec![Diagnostic::serious(None, error)])?;
@@ -234,6 +248,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
             Kind::Current => Some(c.value),
             Kind::Voltmeter => Some(0.0),
             Kind::Ground => None,
+            Kind::Capacitor => unreachable!("Capacitors are rejected before solving"),
             Kind::Voltage | Kind::Ammeter => {
                 branch += 1;
                 Some(solved[branch - 1])

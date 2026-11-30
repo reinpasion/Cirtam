@@ -7,8 +7,8 @@ Cirtam is a circuit simulator built to expand gradually from fundamental circuit
 - Supports linear DC operating-point analysis only.
 - Supports resistors, independent DC voltage and current sources, ground, and ideal voltmeters and ammeters.
 - Solving is limited to 512 components and 2,048 wire segments.
-- Capacitors, inductors, LEDs, microcontrollers, and other advanced components are not supported yet.
-- The desktop app currently runs the solver synchronously.
+- Capacitors can be placed, wired, and edited in the desktop editor. File support is planned for 0.0.5 and simulation for a later release.
+- Timed and Live runs sample DC operating points. The readings stay steady until an accepted Live source edit changes the operating point.
 
 ## Set-up
 
@@ -24,7 +24,12 @@ To run the automated checks:
 cargo test --locked
 ```
 
-Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space** to calculate its DC operating point.
+Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space** to start sampling DC operating points on a background worker.
+
+- **Timed** samples from zero to the end time without pacing. **Save results from** controls plot retention. The final step is shorter when needed to sample exactly at the end time.
+- **Live** uses the same timestep with a target number of simulated seconds per real second. **As fast as possible** removes the pacing wait.
+- **Pause** waits for the current step to finish. **Run** resumes at the next step. **Stop** returns to the design and discards the run. Timed completion keeps the final reading and up to 1,024 recent retained samples available until Stop.
+- During Live, open the details for an independent DC source to queue a run-local value for the next step. A paused edit takes effect on Resume. The saved circuit keeps its original value.
 
 ## Project folder explanation
 
@@ -35,9 +40,12 @@ Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space
 | `crates/cirtam-core/` | Circuit model, topology, validation, solver, diagnostics, and `.crtm` persistence |
 | `examples/` | Example circuit files |
 | `spec/` | Specifications, including the `.crtm` save format |
-| `agent/` | Project guidance and AI workflow documents |
+| [`AGENTS.md`](AGENTS.md) | Project scope, Rust standards, and agent workflow |
+| [`architecture.md`](architecture.md) | Workspace architecture and module responsibilities |
 | `Cargo.toml` | Rust workspace configuration |
 
 ## Version
 
-*0.1 — Initial foundation Provides* a graphical circuit editor, basic linear DC components, DC operating-point solving, and `.crtm` circuit files. Future versions may add analyses and components after their behavior and file representation are defined.
+*0.0.4 — Capacitor placement and editing* adds an ideal non-polarized capacitor to the desktop component palette. The [roadmap](roadmap.md) tracks `.crtm` and simulation support.
+
+See the [version history](version.md) for previous updates.
