@@ -2,6 +2,13 @@
 
 Completed updates are listed newest first.
 
+## 0.0.6 — Step-voltage source specification
+
+- Added the [step-voltage source specification](spec/step-voltage-source.md) defining initial voltage, final voltage, and transition time in volts and seconds, with finite-value validation and a nonnegative transition time.
+- Defined the source voltage before, during, and after the transition, including a right-continuous instantaneous step when the transition time is zero.
+- Recorded the 0 V to 10 V step at time zero from the capacitor reference case and kept the capacitor's independent 0 V starting voltage distinct from the source's step.
+- Step-voltage source editing, validation, and persistence are planned for 0.0.7; transient solving remains in later roadmap milestones.
+
 ## 0.0.5 — Capacitor persistence
 
 - Added capacitor saving and reopening in `.crtm` files with capacitance in farads, position, rotation, terminal identities, and wiring.

@@ -31,9 +31,10 @@ report a floating-node diagnostic for the affected node.
 
 Connect a voltage source, resistor, and capacitor in series. Connect the source
 positive terminal to capacitor terminal 1 through the resistor, and return
-capacitor terminal 2 to the grounded source negative terminal. The source
-holds at 0 V before stepping to 10 V at time zero. Start the capacitor
-with 0 V across its terminals and advance using fixed-step Backward Euler.
+capacitor terminal 2 to the grounded source negative terminal. The
+[step-voltage source](step-voltage-source.md) holds at 0 V before stepping to
+10 V at time zero with a zero transition time. Start the capacitor with 0 V
+across its terminals and advance using fixed-step Backward Euler.
 
 Gear 2 and trapezoidal integration are planned successors. Validate each
 separately against reference circuits before switching from Backward Euler.
