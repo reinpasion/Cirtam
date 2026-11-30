@@ -14,13 +14,18 @@ contains:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `Resistor`, `Voltage`, `Current`, `Ground`, `Voltmeter`, or `Ammeter` |
+| `kind` | `Resistor`, `Capacitor`, `Voltage`, `Current`, `Ground`, `Voltmeter`, or `Ammeter` |
 | `at` | Center as integer grid coordinates `[x, y]`, with y increasing down |
 | `rotation` | Clockwise quarter-turns from 0 to 3 |
 | `label` | User label, possibly empty |
-| `value` | Finite SI value in ohms, volts, or amperes. Ground and ideal meters require 0. |
+| `value` | Finite SI value in ohms, farads, volts, or amperes. Ground and ideal meters require 0. |
 | `ratings` | Optional resistor-only object with `power_watts` (positive watts) and `tolerance_percent` (0–100, as a percentage). Either field can be omitted. |
 | `actual_ohms` | Optional stored sample for a resistor with tolerance. It must be finite, positive, and within the nominal tolerance range. When absent, the solver uses `value`. |
+
+`Capacitor` stores its capacitance in `value` as a positive, finite number of
+farads. It has no `ratings` or `actual_ohms`; a capacitor carrying either
+resistor-only field loads for repair, but saving rejects it. Capacitors use the
+same terminal order and rotation rules as other two-terminal components.
 
 Older documents with no `ratings` load with both fields unspecified. Loading
 valid geometry with invalid electrical values lets the editor show and repair
@@ -59,6 +64,13 @@ explicit connectivity.
 
 Version 2 documents require explicit connections. Opening a coordinate-based
 version 1 document in the editor materializes its inferred joins.
+
+Capacitor support adds only a new `kind` value. It changes no existing field,
+default, connection rule, or document meaning, so it requires no format-version
+bump or migration. Version 1 and version 2 documents written before capacitor
+persistence open with their original component values and connections. A reader
+older than 0.0.5 does not recognize `Capacitor` and cannot open a document that
+contains one; update that reader before exchanging such a file.
 
 Files store circuit geometry and values. Selection, editor history, zoom,
 and simulation results are session state.

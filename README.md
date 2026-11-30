@@ -7,7 +7,7 @@ Cirtam is a circuit simulator built to expand gradually from fundamental circuit
 - Supports linear DC operating-point analysis only.
 - Supports resistors, independent DC voltage and current sources, ground, and ideal voltmeters and ammeters.
 - Solving is limited to 512 components and 2,048 wire segments.
-- Capacitors can be placed, wired, and edited in the desktop editor. File support is planned for 0.0.5 and simulation for a later release.
+- Capacitors can be placed, wired, edited, saved, and reopened in `.crtm` files. Simulation is planned for a later release.
 - Timed and Live runs sample DC operating points. The readings stay steady until an accepted Live source edit changes the operating point.
 
 ## Set-up
@@ -46,6 +46,6 @@ Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space
 
 ## Version
 
-*0.0.4 — Capacitor placement and editing* adds an ideal non-polarized capacitor to the desktop component palette. The [roadmap](roadmap.md) tracks `.crtm` and simulation support.
+*0.0.5 — Capacitor persistence* saves and reopens wired capacitors with their capacitance, geometry, terminals, and connections while keeping existing version 1 and version 2 circuit files compatible. The [roadmap](roadmap.md) tracks simulation support.
 
 See the [version history](version.md) for previous updates.

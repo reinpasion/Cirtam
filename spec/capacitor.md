@@ -1,8 +1,10 @@
 # Ideal capacitor
 
-The desktop editor in 0.0.4 places non-polarized capacitors with two terminals.
-New capacitors default to 10 µF. Saving and loading are planned for 0.0.5.
-Simulation is scheduled separately in the [roadmap](../roadmap.md).
+The desktop editor places non-polarized capacitors with two terminals. New
+capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
+their capacitance, position, rotation, terminals, and wiring; the
+[save format](save-formats.md) documents the representation. Simulation is
+scheduled separately in the [roadmap](../roadmap.md).
 
 ## Capacitance entry
 

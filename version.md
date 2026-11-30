@@ -2,9 +2,12 @@
 
 Completed updates are listed newest first.
 
-## Upcoming
+## 0.0.5 — Capacitor persistence
 
-- **0.0.5** — Add capacitor saving and loading while preserving compatibility with existing circuit files.
+- Added capacitor saving and reopening in `.crtm` files with capacitance in farads, position, rotation, terminal identities, and wiring.
+- Existing version 1 and version 2 documents keep their original component values and electrical connections. Capacitors use the existing component fields, so the format version and migration rules stay unchanged.
+- Invalid capacitance is rejected on save, while structurally valid files with repairable values still open for editing. A failed save preserves the prior file and leaves edits marked as unsaved.
+- Capacitor circuits remain blocked from simulation until the solver milestone.
 
 ## 0.0.4 — Capacitor placement and editing
 

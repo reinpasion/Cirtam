@@ -12,8 +12,6 @@ impl Point {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     Resistor,
-    // shortcut: Capacitors are editor-only until circuit-file support in 0.0.5.
-    #[serde(skip)]
     Capacitor,
     Voltage,
     Current,

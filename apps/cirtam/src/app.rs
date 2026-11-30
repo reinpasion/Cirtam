@@ -707,10 +707,8 @@ impl Editor {
         if history_y {
             self.history(true);
         }
-        if modifiers.command {
-            if pressed(Key::O) {
-                self.file_action(FileAction::Open);
-            }
+        if modifiers.command && pressed(Key::O) {
+            self.file_action(FileAction::Open);
         }
     }
 
@@ -1547,9 +1545,10 @@ mod interaction_tests {
     #[test]
     fn details_cancel_preserves_malformed_data_and_apply_repairs_fixed_components() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.circuit =
-            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            ..Editor::default()
+        };
         editor.circuit.make_connections_explicit();
 
         let click_button = |editor: &mut Editor, output: &egui::FullOutput, label: &str| {
@@ -1640,9 +1639,10 @@ mod interaction_tests {
 
     #[test]
     fn details_apply_clears_stray_resistor_fields_from_a_negative_source() {
-        let mut editor = Editor::default();
-        editor.circuit =
-            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            ..Editor::default()
+        };
         let source = &mut editor.circuit.components[0];
         source.value = -10.0;
         source.ratings = Ratings {
@@ -2155,16 +2155,20 @@ mod interaction_tests {
         assert!((editor.circuit.components[0].value / 1e-5 - 1.0).abs() < 1e-12);
     }
 
-    #[test]
-    fn blocked_capacitor_save_and_run_keep_the_edited_document() {
-        let path = std::env::temp_dir().join(format!(
-            "cirtam-capacitor-save-{}-{}.crtm",
+    fn temp_crtm_path(tag: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "cirtam-{tag}-{}-{}.crtm",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
                 .as_nanos()
-        ));
+        ))
+    }
+
+    #[test]
+    fn wired_capacitor_saves_and_reopens_but_still_cannot_run() {
+        let path = temp_crtm_path("capacitor-save");
         let original = include_str!("../../../examples/divider.crtm");
         std::fs::write(&path, original).unwrap();
         let mut circuit = persistence::decode(original).unwrap();
@@ -2175,29 +2179,139 @@ mod interaction_tests {
             path: Some(path.clone()),
             ..Editor::default()
         };
+        let mut capacitor = Component::new(Kind::Capacitor, Point(15, 0));
+        capacitor.rotation = 1;
+        capacitor.label = "C1".into();
+        capacitor.value = 4.7e-6;
         editor
-            .try_change(|c| wiring::add_component(c, Component::new(Kind::Capacitor, Point(15, 0))))
+            .try_change(|c| wiring::add_component(c, capacitor))
+            .unwrap();
+        let index = editor.circuit.components.len() - 1;
+        editor
+            .try_change(|c| {
+                let target = |part: usize, terminal: usize| {
+                    wiring::Target::Node(
+                        c.connections.as_ref().unwrap().terminals[part][terminal],
+                        c.components[part].terminal(terminal),
+                    )
+                };
+                let (from, to) = (target(0, 0), target(index, 0));
+                wiring::connect(c, from, &[], to)
+            })
             .unwrap();
         let edited = editor.circuit.clone();
-        let saved = editor.save(false);
-        let preserved = std::fs::read_to_string(&path).unwrap();
-        std::fs::remove_file(&path).unwrap();
-        assert!(!saved);
-        assert_eq!(preserved, original);
-        assert_eq!(editor.path, Some(path));
-        assert!(editor.notice.contains("0.0.5"));
         assert_ne!(editor.saved, edited);
-        assert_eq!(editor.circuit, edited);
+
+        assert!(editor.save(false));
+        assert_eq!(editor.saved, edited);
+        assert_eq!(editor.path, Some(path.clone()));
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let mut reopened = persistence::decode(&text).unwrap();
+        reopened.make_connections_explicit();
+        assert_eq!(reopened, edited);
+        let part = &reopened.components[index];
+        assert_eq!(
+            (part.kind, part.at, part.rotation),
+            (Kind::Capacitor, Point(15, 0), 1)
+        );
+        assert_eq!((part.label.as_str(), part.value), ("C1", 4.7e-6));
+        assert_eq!(
+            reopened.connections.as_ref().unwrap().terminals[index],
+            edited.connections.as_ref().unwrap().terminals[index]
+        );
 
         editor.run();
         assert!(editor.design());
         assert!(editor.notice.contains("Capacitor simulation"));
         assert_eq!(editor.circuit, edited);
         let diagnostic = solver::solve(&edited).unwrap_err().remove(0);
-        assert_eq!(
-            diagnostic.location,
-            Some(Location::Component(edited.components.len() - 1))
-        );
+        assert_eq!(diagnostic.location, Some(Location::Component(index)));
         assert_eq!(diagnostic.message, editor.notice);
+    }
+
+    #[test]
+    fn failed_capacitor_save_keeps_the_file_and_unsaved_edits_until_repaired() {
+        let path = temp_crtm_path("capacitor-repair");
+        let divider = include_str!("../../../examples/divider.crtm");
+        let original = divider.replacen(
+            "\"components\": [",
+            "\"components\": [{\"kind\": \"Capacitor\", \"at\": [15, 0], \"rotation\": 1, \
+             \"label\": \"C1\", \"value\": 0},",
+            1,
+        );
+        assert_ne!(original, divider);
+        std::fs::write(&path, &original).unwrap();
+        let mut circuit = persistence::decode(&original).unwrap();
+        circuit.make_connections_explicit();
+        let index = 0;
+        assert_eq!(circuit.components[index].kind, Kind::Capacitor);
+        let mut editor = Editor {
+            saved: circuit.clone(),
+            circuit,
+            path: Some(path.clone()),
+            ..Editor::default()
+        };
+        editor
+            .try_change(|c| wiring::add_component(c, Component::new(Kind::Resistor, Point(15, 8))))
+            .unwrap();
+        let edited = editor.circuit.clone();
+
+        assert!(!editor.save(false));
+        let preserved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(preserved, original);
+        assert!(editor
+            .notice
+            .contains("Capacitance must be greater than zero"));
+        assert_ne!(editor.saved, edited);
+        assert_eq!(editor.circuit, edited);
+
+        editor.open_details(index, false);
+        let mut details = editor.details.take().unwrap();
+        details.value = "10 uF".into();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        let repaired = editor.circuit.components[index].value;
+        assert!((repaired / 1e-5 - 1.0).abs() < 1e-12);
+
+        assert!(editor.save(false));
+        let reopened = persistence::decode(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            reopened.components[index].value.to_bits(),
+            repaired.to_bits()
+        );
+        assert_eq!(editor.saved, editor.circuit);
+    }
+
+    #[test]
+    fn failed_capacitor_write_leaves_no_temp_file_and_stays_unsaved() {
+        let dir = temp_crtm_path("capacitor-write").with_extension("");
+        let target = dir.join("circuit.crtm");
+        // A directory at the target makes the final rename fail after the temp file is written.
+        std::fs::create_dir_all(&target).unwrap();
+        let mut editor = Editor {
+            path: Some(target.clone()),
+            ..Editor::default()
+        };
+        editor
+            .try_change(|c| wiring::add_component(c, Component::new(Kind::Capacitor, Point(0, 0))))
+            .unwrap();
+        let edited = editor.circuit.clone();
+
+        let saved = editor.save(false);
+        let leftovers: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        let target_is_dir = target.is_dir();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(!saved);
+        assert_eq!(leftovers, [std::ffi::OsString::from("circuit.crtm")]);
+        assert!(target_is_dir);
+        assert!(editor.notice.starts_with("Save failed."));
+        assert_ne!(editor.saved, edited);
+        assert_eq!(editor.circuit, edited);
     }
 }

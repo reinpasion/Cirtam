@@ -760,4 +760,30 @@ mod tests {
         );
         moved.validate_geometry().unwrap();
     }
+
+    #[test]
+    fn rotated_capacitor_wired_through_a_bend_round_trips_through_the_file_format() {
+        let mut circuit = imported_max_ground();
+        let mut capacitor = Component::new(Kind::Capacitor, Point(6, 0));
+        capacitor.rotation = 1;
+        capacitor.value = 2.2e-7;
+        add_component(&mut circuit, capacitor).unwrap();
+        let from = circuit.components[0].terminal(0);
+        let to = circuit.components[1].terminal(1);
+        let capacitor_id = circuit.connections.as_ref().unwrap().terminals[1][1];
+        connect(
+            &mut circuit,
+            Target::Node(MAX_NODE_ID, from),
+            &[Point(1, 3)],
+            Target::Node(capacitor_id, to),
+        )
+        .unwrap();
+        assert!(!circuit.connections.as_ref().unwrap().bends.is_empty());
+
+        assert_round_trip(&circuit);
+        let reopened = persistence::decode(&persistence::encode(&circuit).unwrap()).unwrap();
+        assert_eq!(reopened.components[1].rotation, 1);
+        assert_eq!(reopened.components[1].value.to_bits(), 2.2e-7_f64.to_bits());
+        assert_eq!(reopened.connections, circuit.connections);
+    }
 }
