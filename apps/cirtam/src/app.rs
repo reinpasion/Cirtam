@@ -38,6 +38,8 @@ pub struct Details {
     index: usize,
     label: String,
     value: String,
+    final_voltage: String,
+    transition_time: String,
     power_rating: String,
     tolerance: String,
     focus_value: bool,
@@ -263,6 +265,14 @@ impl Editor {
             index,
             label: c.label.clone(),
             value: c.value.to_string(),
+            final_voltage: c
+                .step
+                .map(|step| step.final_volts.to_string())
+                .unwrap_or_default(),
+            transition_time: c
+                .step
+                .map(|step| step.transition_seconds.to_string())
+                .unwrap_or_default(),
             power_rating: c
                 .ratings
                 .power_watts
@@ -299,7 +309,31 @@ impl Editor {
                         ui.label("Label");
                         ui.text_edit_singleline(&mut details.label);
                     });
-                    if let Some(unit) = kind.unit() {
+                    if kind == Kind::StepVoltage {
+                        for (label, field, unit) in [
+                            ("Initial voltage", &mut details.value, "V"),
+                            ("Final voltage", &mut details.final_voltage, "V"),
+                            ("Transition time", &mut details.transition_time, "s"),
+                        ] {
+                            ui.horizontal(|ui| {
+                                ui.label(label);
+                                let input = ui.add(
+                                    egui::TextEdit::singleline(field)
+                                        .font(egui::TextStyle::Monospace),
+                                );
+                                if details.focus_value && label == "Initial voltage" {
+                                    input.request_focus();
+                                    details.focus_value = false;
+                                }
+                                apply |=
+                                    input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                ui.monospace(unit);
+                            });
+                        }
+                        ui.label(
+                            "The source changes linearly from the initial to the final voltage.",
+                        );
+                    } else if let Some(unit) = kind.unit() {
                         ui.horizontal(|ui| {
                             ui.label(if kind == Kind::Capacitor { "Capacitance" } else { "Value" });
                             let input = ui.add(
@@ -452,28 +486,48 @@ impl Editor {
     fn apply_details(&mut self, details: &mut Details) {
         let component = &self.circuit.components[details.index];
         let kind = component.kind;
-        let candidate = kind.unit().map_or(Ok(0.0), |_| kind.parse_value(&details.value))
-            .and_then(|value| {
-                let ratings = if kind == Kind::Resistor {
-                    Ratings {
-                        power_watts: optional_rating(&details.power_rating, "Power rating")?,
-                        tolerance_percent: optional_rating(&details.tolerance, "Tolerance")?,
-                    }
-                } else {
-                    Ratings::default()
-                };
+        let candidate = if kind == Kind::StepVoltage {
+            kind.parse_value(&details.value).and_then(|initial| {
+                let final_volts = kind.parse_value(&details.final_voltage)?;
+                let transition_seconds =
+                    cirtam_core::circuit::parse_seconds(&details.transition_time)?;
                 let mut updated = component.clone();
-                crate::resistance::edit_values(&mut updated, value, ratings)?;
-                updated.validate_values().map_err(|error| {
-                    if kind == Kind::Resistor && updated.actual_ohms.is_some() {
-                        format!("{error} Change the nominal resistance or tolerance to replace or clear the stored sample.")
-                    } else {
-                        error
-                    }
-                })?;
+                updated.value = initial;
+                updated.step = Some(cirtam_core::circuit::StepSettings {
+                    final_volts,
+                    transition_seconds,
+                });
+                updated.ratings = Ratings::default();
+                updated.actual_ohms = None;
                 updated.label.clone_from(&details.label);
+                updated.validate_values()?;
                 Ok(updated)
-            });
+            })
+        } else {
+            kind.unit()
+                .map_or(Ok(0.0), |_| kind.parse_value(&details.value))
+                .and_then(|value| {
+                    let ratings = if kind == Kind::Resistor {
+                        Ratings {
+                            power_watts: optional_rating(&details.power_rating, "Power rating")?,
+                            tolerance_percent: optional_rating(&details.tolerance, "Tolerance")?,
+                        }
+                    } else {
+                        Ratings::default()
+                    };
+                    let mut updated = component.clone();
+                    crate::resistance::edit_values(&mut updated, value, ratings)?;
+                    updated.validate_values().map_err(|error| {
+                        if kind == Kind::Resistor && updated.actual_ohms.is_some() {
+                            format!("{error} Change the nominal resistance or tolerance to replace or clear the stored sample.")
+                        } else {
+                            error
+                        }
+                    })?;
+                    updated.label.clone_from(&details.label);
+                    Ok(updated)
+                })
+        };
         match candidate {
             Ok(updated) => {
                 self.change(|circuit| circuit.components[details.index] = updated);
@@ -926,7 +980,10 @@ impl Editor {
                 let query = self.search.trim().to_lowercase();
                 for (category, kinds) in [
                     ("Passives", &[Kind::Resistor, Kind::Capacitor][..]),
-                    ("Sources", &[Kind::Voltage, Kind::Current][..]),
+                    (
+                        "Sources",
+                        &[Kind::Voltage, Kind::StepVoltage, Kind::Current][..],
+                    ),
                     ("Reference", &[Kind::Ground][..]),
                     ("Meters", &[Kind::Voltmeter, Kind::Ammeter][..]),
                 ] {
@@ -2121,6 +2178,85 @@ mod interaction_tests {
         assert!(editor.circuit.components.is_empty());
         frame(&mut editor, &ctx, vec![key(Key::Escape)]);
         assert!(matches!(editor.tool, Tool::Select));
+    }
+
+    #[test]
+    fn step_source_details_validate_and_apply_initial_final_and_transition() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::StepVoltage, Point(0, 0)),
+        )
+        .unwrap();
+        editor.open_details(0, false);
+        let output = sample_ui_frame(&mut editor, &ctx);
+        for label in ["Initial voltage", "Final voltage", "Transition time"] {
+            assert!(shows_text(&output, label), "{label}");
+        }
+
+        let mut details = editor.details.take().unwrap();
+        details.value = "-2.5".into();
+        details.final_voltage = "5k".into();
+        details.transition_time = "10m".into();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none(), "{:?}", details.error);
+        let step = editor.circuit.components[0].step.unwrap();
+        assert_eq!(editor.circuit.components[0].value, -2.5);
+        assert_eq!(step.final_volts, 5000.0);
+        assert!((step.transition_seconds - 0.01).abs() < 1e-12);
+
+        let edited = editor.circuit.clone();
+        for (initial, final_voltage, transition_time) in [
+            ("Inf", "10", "0"),
+            ("0", "NaN", "0"),
+            ("0", "10", "-1"),
+            ("0", "10", "oops"),
+        ] {
+            details.value = initial.into();
+            details.final_voltage = final_voltage.into();
+            details.transition_time = transition_time.into();
+            editor.apply_details(&mut details);
+            assert!(
+                details.error.is_some(),
+                "{initial} {final_voltage} {transition_time}"
+            );
+            assert_eq!(editor.circuit, edited);
+        }
+
+        details.value = "0".into();
+        details.final_voltage = "10".into();
+        details.transition_time = "0".into();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        assert_eq!(
+            editor.circuit.components[0].step,
+            Some(cirtam_core::circuit::StepSettings {
+                final_volts: 10.0,
+                transition_seconds: 0.0,
+            })
+        );
+    }
+
+    #[test]
+    fn step_source_run_reports_unsupported_transient_analysis() {
+        let mut circuit =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        circuit.components[0].kind = Kind::StepVoltage;
+        circuit.components[0].value = 0.0;
+        circuit.components[0].step = Some(cirtam_core::circuit::StepSettings::default());
+        circuit.make_connections_explicit();
+        let edited = circuit.clone();
+        let mut editor = Editor {
+            saved: circuit.clone(),
+            circuit,
+            ..Editor::default()
+        };
+
+        editor.run();
+        assert!(editor.design());
+        assert_eq!(editor.circuit, edited);
+        assert!(editor.notice.contains("Transient analysis"));
     }
 
     #[test]

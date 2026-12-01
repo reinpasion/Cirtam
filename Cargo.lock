@@ -476,7 +476,7 @@ dependencies = [
 
 [[package]]
 name = "cirtam"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "cirtam-core",
  "eframe",
@@ -488,7 +488,7 @@ dependencies = [
 
 [[package]]
 name = "cirtam-core"
-version = "0.0.6"
+version = "0.0.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -496,7 +496,7 @@ dependencies = [
 
 [[package]]
 name = "cirtam-i"
-version = "0.0.6"
+version = "0.0.7"
 
 [[package]]
 name = "clipboard-win"

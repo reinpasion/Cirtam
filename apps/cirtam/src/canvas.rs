@@ -132,10 +132,21 @@ fn wire_bounds(t: Transform, w: Wire) -> Rect {
 }
 
 fn caption(c: &Component) -> String {
-    let value = c
-        .kind
-        .unit()
-        .map(|unit| format!("{} {unit}", display_metric(c.value)));
+    let value = if c.kind == Kind::StepVoltage {
+        Some(match c.step {
+            Some(step) => format!(
+                "{}→{} V · {} s",
+                display_metric(c.value),
+                display_metric(step.final_volts),
+                display_metric(step.transition_seconds)
+            ),
+            None => format!("{} V · step settings missing", display_metric(c.value)),
+        })
+    } else {
+        c.kind
+            .unit()
+            .map(|unit| format!("{} {unit}", display_metric(c.value)))
+    };
     match (c.label.is_empty(), value) {
         (true, Some(value)) => value,
         (false, Some(value)) => format!("{} · {value}", c.label),
@@ -852,6 +863,11 @@ fn draw_component(
                     line(local(-0.42, 0.0), local(-0.13, 0.0));
                     line(local(-0.275, -0.15), local(-0.275, 0.15));
                     line(local(0.13, 0.0), local(0.42, 0.0));
+                }
+                Kind::StepVoltage => {
+                    line(local(-0.45, -0.16), local(-0.12, -0.16));
+                    line(local(-0.12, -0.16), local(-0.12, 0.16));
+                    line(local(-0.12, 0.16), local(0.45, 0.16));
                 }
                 Kind::Voltmeter | Kind::Ammeter => {
                     let symbol = if c.kind == Kind::Voltmeter { "V" } else { "A" };

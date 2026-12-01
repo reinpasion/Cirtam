@@ -151,6 +151,10 @@ mod tests {
             suggestions("capacitor", true).as_slice(),
             [Action::Place(Kind::Capacitor)]
         ));
+        assert!(matches!(
+            suggestions("step", true).as_slice(),
+            [Action::Place(Kind::StepVoltage)]
+        ));
         assert!(matches!(suggestions("", false).as_slice(), [Action::Stop]));
     }
 }

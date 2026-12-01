@@ -38,13 +38,26 @@ impl Sets {
 }
 
 pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
-    let index = circuit
+    let (index, kind) = circuit
         .components
         .iter()
-        .position(|part| part.kind == Kind::Capacitor)?;
+        .enumerate()
+        .find_map(|(index, part)| {
+            matches!(part.kind, Kind::Capacitor | Kind::StepVoltage).then_some((index, part.kind))
+        })?;
+    let message = match kind {
+        Kind::Capacitor => {
+            "Capacitor simulation is planned for a later release. Remove capacitors to run this circuit."
+        }
+        Kind::StepVoltage => {
+            "Transient analysis is not available, so a step voltage source cannot be simulated. \
+             Remove step voltage sources to run this circuit."
+        }
+        _ => unreachable!("only unsupported component kinds reach this match"),
+    };
     Some(Diagnostic::serious(
         Some(Location::Component(index)),
-        "Capacitor simulation is planned for a later release. Remove capacitors to run this circuit.",
+        message,
     ))
 }
 
@@ -249,6 +262,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
             Kind::Voltmeter => Some(0.0),
             Kind::Ground => None,
             Kind::Capacitor => unreachable!("Capacitors are rejected before solving"),
+            Kind::StepVoltage => unreachable!("Step voltage sources are rejected before solving"),
             Kind::Voltage | Kind::Ammeter => {
                 branch += 1;
                 Some(solved[branch - 1])

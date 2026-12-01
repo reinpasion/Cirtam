@@ -2,10 +2,10 @@
 
 A step voltage source is an independent ideal voltage source whose terminal
 voltage changes from one specified level to another at the start of a transient
-run. Cirtam 0.0.6 defines the model and its reference case only. Editor controls,
-input validation, and `.crtm` persistence are planned for 0.0.7. Transient
-solving follows in later roadmap milestones. A step voltage source is not
-available in the editor or in saved circuits in 0.0.6.
+run. Cirtam 0.0.7 adds editor controls, input validation, and `.crtm`
+persistence. Transient solving follows in later roadmap milestones, so a circuit
+containing a step voltage source reports an unsupported-analysis diagnostic
+instead of a DC result. Cirtam 0.0.6 defined the model and its reference case.
 
 ## Parameters
 
@@ -21,10 +21,17 @@ voltage source. Negative voltage levels are valid and reverse the source
 polarity. An equal initial and final voltage makes the source constant at that
 level.
 
-Store voltage levels in volts and transition time in seconds. The editor entry
-defined in 0.0.7 uses the existing case-sensitive SI prefixes for voltage and
+Store voltage levels in volts and transition time in seconds. In `.crtm` files,
+`value` holds the initial voltage and the `step` object holds `final_volts` and
+`transition_seconds`, as described in the [save format](save-formats.md#circuit-documents).
+The editor entry uses the existing case-sensitive SI prefixes for voltage and
 time, including `p`, `n`, `u`/`µ`/`μ`, `m`, `k`, `M`, and `G`. Validate the
 converted values, not only the typed number.
+
+The editor places a new step voltage source with an initial voltage of `0 V`, a
+final voltage of `10 V`, and a transition time of `0 s`. Details edits the
+initial voltage, final voltage, and transition time. These controls, like the
+file boundary, require finite values and a nonnegative transition time.
 
 ## Validation
 
@@ -55,7 +62,15 @@ Thus the source holds the initial voltage before the transition, changes
 linearly during it, and holds the final voltage at and after its end. A zero
 transition time is a right-continuous ideal step: the value at exactly `t = 0`
 is the final voltage. All step sources share the same analysis origin; there is
-no separate delay parameter in 0.0.6.
+no separate delay parameter in 0.0.7.
+
+## Analysis availability
+
+Cirtam 0.0.7 supports placement, wiring, editing, and persistence but not
+transient solving. Running a circuit that contains a step voltage source reports
+a serious unsupported-analysis diagnostic at that source and asks the user to
+remove it. The other independent DC voltage and current sources keep their
+existing DC behavior.
 
 ## Capacitor reference case
 

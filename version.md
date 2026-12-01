@@ -2,6 +2,13 @@
 
 Completed updates are listed newest first.
 
+## 0.0.7 — Step-voltage source editing and persistence
+
+- Added a step voltage source to the component palette. Place, rotate, move, wire, and edit its initial voltage, final voltage, and transition time with the existing SI prefixes and finite-value validation.
+- Added `.crtm` saving and reopening for the source's settings, geometry, terminals, and connections. The `StepVoltage` kind stores the initial voltage in `value` and the final voltage and transition time in a `step` object; the format version stays unchanged because no existing field or connection rule changed.
+- Existing version 1 and version 2 documents keep their original component values and connections. Readers older than 0.0.7 cannot open files that contain a step voltage source.
+- Running a circuit that contains a step voltage source reports a serious unsupported-analysis diagnostic. Transient solving and DC behavior for the new source remain in later roadmap milestones; existing DC sources are unchanged.
+
 ## 0.0.6 — Step-voltage source specification
 
 - Added the [step-voltage source specification](spec/step-voltage-source.md) defining initial voltage, final voltage, and transition time in volts and seconds, with finite-value validation and a nonnegative transition time.

@@ -14,6 +14,7 @@ pub enum Kind {
     Resistor,
     Capacitor,
     Voltage,
+    StepVoltage,
     Current,
     Ground,
     Voltmeter,
@@ -21,10 +22,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Resistor,
         Self::Capacitor,
         Self::Voltage,
+        Self::StepVoltage,
         Self::Current,
         Self::Ground,
         Self::Voltmeter,
@@ -36,6 +38,7 @@ impl Kind {
             Self::Resistor => "Resistor",
             Self::Capacitor => "Capacitor",
             Self::Voltage => "DC voltage source",
+            Self::StepVoltage => "Step voltage source",
             Self::Current => "DC current source",
             Self::Ground => "Ground",
             Self::Voltmeter => "Voltmeter",
@@ -47,7 +50,7 @@ impl Kind {
         match self {
             Self::Resistor => Some("Ω"),
             Self::Capacitor => Some("F"),
-            Self::Voltage => Some("V"),
+            Self::Voltage | Self::StepVoltage => Some("V"),
             Self::Current => Some("A"),
             _ => None,
         }
@@ -58,6 +61,7 @@ impl Kind {
             Self::Resistor => 1000.0,
             Self::Capacitor => 1e-5,
             Self::Voltage => 5.0,
+            Self::StepVoltage => 0.0,
             Self::Current => 0.001,
             _ => 0.0,
         }
@@ -88,25 +92,69 @@ impl Kind {
         } else {
             input
         };
-        let (number, multiplier) = match input.chars().last() {
-            Some('p') => (&input[..input.len() - 1], 1e-12),
-            Some('n') => (&input[..input.len() - 1], 1e-9),
-            Some('u' | 'µ' | 'μ') => (&input[..input.char_indices().last().unwrap().0], 1e-6),
-            Some('m') => (&input[..input.len() - 1], 1e-3),
-            Some('k') => (&input[..input.len() - 1], 1e3),
-            Some('M') => (&input[..input.len() - 1], 1e6),
-            Some('G') => (&input[..input.len() - 1], 1e9),
-            _ => (input, 1.0),
-        };
-        let value = number.trim_end().parse::<f64>().map_err(|_| {
+        let value = parse_si(input).ok_or_else(|| {
             if self == Self::Capacitor {
-                "Enter capacitance in farads, such as 10 µF or 100 nF.".into()
+                "Enter capacitance in farads, such as 10 µF or 100 nF.".to_owned()
             } else {
                 "Enter a number such as 4.7k or 2m.".to_owned()
             }
-        })? * multiplier;
+        })?;
         self.check_value(value)?;
         Ok(value)
+    }
+}
+
+/// Parses a finite, nonnegative time in seconds using the same SI prefixes as
+/// component values. A zero transition time is a valid instantaneous step.
+pub fn parse_seconds(input: &str) -> Result<f64, String> {
+    let value = parse_si(input.trim()).ok_or("Enter a time in seconds, such as 10m or 0.5.")?;
+    if !value.is_finite() {
+        return Err("Transition time must be finite and zero or greater.".into());
+    }
+    if value < 0.0 {
+        return Err("Transition time must be zero or greater.".into());
+    }
+    Ok(value)
+}
+
+fn parse_si(input: &str) -> Option<f64> {
+    let (number, multiplier) = match input.chars().last()? {
+        'p' => (&input[..input.len() - 1], 1e-12),
+        'n' => (&input[..input.len() - 1], 1e-9),
+        'u' | 'µ' | 'μ' => (&input[..input.char_indices().last()?.0], 1e-6),
+        'm' => (&input[..input.len() - 1], 1e-3),
+        'k' => (&input[..input.len() - 1], 1e3),
+        'M' => (&input[..input.len() - 1], 1e6),
+        'G' => (&input[..input.len() - 1], 1e9),
+        _ => (input, 1.0),
+    };
+    Some(number.trim_end().parse::<f64>().ok()? * multiplier)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StepSettings {
+    pub final_volts: f64,
+    pub transition_seconds: f64,
+}
+
+impl Default for StepSettings {
+    fn default() -> Self {
+        Self {
+            final_volts: 10.0,
+            transition_seconds: 0.0,
+        }
+    }
+}
+
+impl StepSettings {
+    pub fn validate(self) -> Result<(), String> {
+        if !self.final_volts.is_finite() {
+            return Err("Final voltage must be finite.".into());
+        }
+        if !self.transition_seconds.is_finite() || self.transition_seconds < 0.0 {
+            return Err("Transition time must be finite and zero or greater.".into());
+        }
+        Ok(())
     }
 }
 
@@ -119,6 +167,8 @@ pub struct Component {
     pub rotation: u8,
     pub label: String,
     pub value: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<StepSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual_ohms: Option<f64>,
 }
@@ -160,6 +210,18 @@ impl Component {
     pub fn validate_values(&self) -> Result<(), String> {
         self.kind.check_value(self.value)?;
         self.ratings.validate(self.kind)?;
+        if self.kind == Kind::StepVoltage {
+            self.step
+                .ok_or(
+                    "A step voltage source requires final voltage and transition time. \
+                     Open Details and click Apply to repair it.",
+                )?
+                .validate()?;
+        } else if self.step.is_some() {
+            return Err("Step settings apply only to step voltage sources. \
+                 Open Details and click Apply to remove them."
+                .into());
+        }
         if let Some(actual) = self.actual_ohms {
             let tolerance = self
                 .ratings
@@ -192,6 +254,7 @@ impl Component {
             rotation: 0,
             label: String::new(),
             value: kind.default_value(),
+            step: (kind == Kind::StepVoltage).then(StepSettings::default),
             actual_ohms: None,
         }
     }

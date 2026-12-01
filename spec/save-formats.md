@@ -14,18 +14,27 @@ contains:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` | `Resistor`, `Capacitor`, `Voltage`, `Current`, `Ground`, `Voltmeter`, or `Ammeter` |
+| `kind` | `Resistor`, `Capacitor`, `Voltage`, `StepVoltage`, `Current`, `Ground`, `Voltmeter`, or `Ammeter` |
 | `at` | Center as integer grid coordinates `[x, y]`, with y increasing down |
 | `rotation` | Clockwise quarter-turns from 0 to 3 |
 | `label` | User label, possibly empty |
 | `value` | Finite SI value in ohms, farads, volts, or amperes. Ground and ideal meters require 0. |
 | `ratings` | Optional resistor-only object with `power_watts` (positive watts) and `tolerance_percent` (0–100, as a percentage). Either field can be omitted. |
 | `actual_ohms` | Optional stored sample for a resistor with tolerance. It must be finite, positive, and within the nominal tolerance range. When absent, the solver uses `value`. |
+| `step` | Optional step-voltage settings with `final_volts` and `transition_seconds`. Required for `StepVoltage` and absent for other kinds. |
 
 `Capacitor` stores its capacitance in `value` as a positive, finite number of
 farads. It has no `ratings` or `actual_ohms`; a capacitor carrying either
 resistor-only field loads for repair, but saving rejects it. Capacitors use the
 same terminal order and rotation rules as other two-terminal components.
+
+`StepVoltage` stores its initial voltage in `value` and requires a `step` object
+with `final_volts` and `transition_seconds`. All three values are finite: the
+voltage levels are in volts and the transition time is in seconds, with zero or
+greater allowed. It has no `ratings` or `actual_ohms`. A step-voltage source
+without a `step` object, or a `step` object on another kind, loads for repair but
+cannot be saved. See the [step voltage source](step-voltage-source.md) for the
+waveform.
 
 Older documents with no `ratings` load with both fields unspecified. Loading
 valid geometry with invalid electrical values lets the editor show and repair
@@ -71,6 +80,14 @@ bump or migration. Version 1 and version 2 documents written before capacitor
 persistence open with their original component values and connections. A reader
 older than 0.0.5 does not recognize `Capacitor` and cannot open a document that
 contains one; update that reader before exchanging such a file.
+
+Step-voltage support adds the `StepVoltage` kind and an optional `step` object.
+It changes no existing field, default, connection rule, or document meaning, so
+it also requires no format-version bump or migration. Version 1 and version 2
+documents written before 0.0.7 open with their original component values and
+connections. A reader older than 0.0.7 does not recognize `StepVoltage` and
+cannot open a document that contains one; update that reader before exchanging
+such a file.
 
 Files store circuit geometry and values. Selection, editor history, zoom,
 and simulation results are session state.

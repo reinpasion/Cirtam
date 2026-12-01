@@ -6,6 +6,9 @@ pub fn edit_values(
     ratings: Ratings,
 ) -> Result<(), String> {
     component.kind.check_value(nominal)?;
+    if component.kind != Kind::StepVoltage {
+        component.step = None;
+    }
     if component.kind != Kind::Resistor {
         component.value = nominal;
         component.ratings = Ratings::default();
