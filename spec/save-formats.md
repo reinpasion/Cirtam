@@ -72,7 +72,12 @@ save it as version 2 before exchanging it with a reader that supports
 explicit connectivity.
 
 Version 2 documents require explicit connections. Opening a coordinate-based
-version 1 document in the editor materializes its inferred joins.
+version 1 document in the editor materializes its inferred joins. The editor
+splits overlapping wires at inferred junctions and terminals, and emits one
+segment for each pair of endpoints regardless of their order. Consecutive
+collinear segments are merged where exactly two segments share a node with
+no component terminal. Branches, bends, and the electrical connectivity of
+crossings are preserved.
 
 Capacitor support adds only a new `kind` value. It changes no existing field,
 default, connection rule, or document meaning, so it requires no format-version
@@ -91,3 +96,32 @@ such a file.
 
 Files store circuit geometry and values. Selection, editor history, zoom,
 and simulation results are session state.
+
+## Audit finding — overlapping legacy wires exceed the solver limit
+
+**Status** Closed. The focused editor regression and `cargo test --locked` passed.
+
+The regression `opening_overlapping_legacy_wires_preserves_dc_readings`
+opens a version 1 `.crtm` file with 65 nested wires along one diagonal,
+alternating endpoint direction. A 2 mA source and a 1 kΩ load connect at
+interior points, with a shared grounded return. The coordinate-based circuit
+solves before open. Before the fix, legacy conversion emitted 2,145 segments
+and exceeded the 2,048-segment DC solver limit.
+
+Deduplication reduced this case to 65 unique segments. Collinear merging
+now reduces it to three. The regression verifies a −2 V source drop and a
+2 V, 2 mA, 4 mW load reading before conversion, after conversion, and after
+a version 2 save and reopen.
+
+## Audit finding — staggered legacy overlaps exceed the solver limit after deduplication
+
+**Status** Closed. The focused editor regression and `cargo test --locked` passed.
+
+The regression `opening_staggered_legacy_overlaps_stays_within_solver_limit`
+replaces the top wire in the version 1 current-load example with 2,045
+staggered, overlapping segments. The document has 2,048 wires and solves
+before conversion. Splitting and deduplication alone produced 4,093
+segments. Collinear merging leaves six segments, including two incident
+to the load terminal along the top wire. The regression compares all
+voltage and current readings before opening, after conversion, and after
+saving and reopening as version 2.

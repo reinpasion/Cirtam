@@ -22,6 +22,10 @@ pub fn encode(circuit: &Circuit) -> Result<String, String> {
 }
 
 pub fn decode(text: &str) -> Result<Circuit, String> {
+    decode_with_version(text).map(|(_, circuit)| circuit)
+}
+
+pub fn decode_with_version(text: &str) -> Result<(u32, Circuit), String> {
     let header: serde_json::Value =
         serde_json::from_str(text).map_err(|error| error.to_string())?;
     if !matches!(
@@ -35,5 +39,5 @@ pub fn decode(text: &str) -> Result<Circuit, String> {
         return Err("Version 2 requires explicit connection records.".into());
     }
     document.circuit.validate_geometry()?;
-    Ok(document.circuit)
+    Ok((document.version, document.circuit))
 }

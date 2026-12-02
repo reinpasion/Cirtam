@@ -10,7 +10,7 @@ flowchart LR
     Run --> Core[cirtam-core]
     Core --> Model[Circuit model and validation]
     Core --> Topology[Electrical topology]
-    Core --> Solver[DC operating point]
+    Core --> Solver[DC operating point and single transient step]
     Core --> Files[.crtm persistence]
     Run --> Results[Snapshots and trace history]
     Results --> UI
@@ -19,6 +19,7 @@ flowchart LR
 
 - `apps/cirtam` is the native editor, interaction layer, rendering, file dialogs, simulation controls, and results presentation.
 - `crates/cirtam-core` owns circuit data, topology, validation, electrical calculations, diagnostics, and circuit-file persistence.
+- The `cirtam-inspect` binary exposes the same saved-circuit report through its CLI and a local MCP stdio server. It loads, converts, and solves with the core APIs.
 - `apps/cirtam-i` is a placeholder for a possible web edition.
 
 ## Current run flow
@@ -27,7 +28,9 @@ The app validates run settings and starts a worker in `apps/cirtam/src/simulatio
 
 The worker keeps solver cadence independent from plot retention and UI refresh. It may reuse a solution when the circuit has not changed. Samples and run-local edits belong to the run and do not mutate the saved editor document. The UI consumes snapshots and presents results through `simulation_ui.rs` and `app.rs`.
 
-The core transient model in `crates/cirtam-core/src/transient.rs` holds a validated fixed timestep and per-run state that starts at simulated time zero. It is separate from the saved circuit and from app scheduling. The desktop Run controls still sample DC operating points; capacitor state and integration follow in later roadmap steps.
+The core transient model in `crates/cirtam-core/src/transient.rs` defines the validated fixed timestep and per-run state. A run starts at simulated time zero with 0 V across each capacitor. The state keys capacitor history by the zero-based index in the run snapshot's `Circuit::components`, whose order stays fixed for the run. Desktop Timed and Live runs sample DC operating points and report unsupported-analysis diagnostics for circuits containing capacitors or step voltage sources.
+
+`TransientState::step_backward_euler` advances one fixed timestep. It evaluates [step voltage sources](../spec/step-voltage-source.md) at the new time and uses the shared linear solver to apply the [capacitor companion terms](../spec/capacitor.md) to the previous voltages. Positive capacitor current flows from terminal 1 to terminal 2. The step returns readings in component order and commits the new time and all terminal 1 minus terminal 2 capacitor voltages together after the full solve produces finite readings. Repeated calls on the same run state use the committed voltages from the previous successful step. A failed step leaves the run state intact.
 
 ## Module ownership
 
@@ -40,8 +43,8 @@ The core transient model in `crates/cirtam-core/src/transient.rs` holds a valida
 | Results presentation | `apps/cirtam/src/simulation_ui.rs` | Run controls and display of published results |
 | Circuit model | `crates/cirtam-core/src/circuit.rs` | Serializable circuit elements, values, geometry, and identities |
 | Topology | `crates/cirtam-core/src/topology.rs` | Electrical connection interpretation and topology invariants |
-| DC solver | `crates/cirtam-core/src/solver.rs` | DC operating-point equations, solution values, and solver diagnostics |
-| Transient model | `crates/cirtam-core/src/transient.rs` | Fixed timestep configuration and per-run state, independent of integration method |
+| Linear solver | `crates/cirtam-core/src/solver.rs` | Shared DC and transient equations, solution values, and solver diagnostics |
+| Transient state | `crates/cirtam-core/src/transient.rs` | Fixed timestep, capacitor history and companion terms, and repeated step solve and commit |
 | Diagnostics | `crates/cirtam-core/src/diagnostics.rs` | Diagnostic data shared between core and UI |
 | Persistence | `crates/cirtam-core/src/persistence.rs` | Encoding and decoding circuit documents |
 

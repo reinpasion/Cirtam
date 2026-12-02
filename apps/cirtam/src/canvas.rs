@@ -48,7 +48,6 @@ pub struct View {
     pub focus_id: Option<egui::Id>,
     pub request_focus: bool,
     pub cursor: Option<Point>,
-    pointer: Option<Pos2>,
     pub drag: Option<Drag>,
     pub(crate) last_value_click: Option<(usize, f64)>,
     pan: Vec2,
@@ -61,7 +60,6 @@ impl Default for View {
             focus_id: None,
             request_focus: true,
             cursor: None,
-            pointer: None,
             drag: None,
             last_value_click: None,
             pan: Vec2::ZERO,
@@ -79,12 +77,26 @@ impl View {
         self.zoom * 100.0
     }
 
+    pub fn zoom_by(&mut self, factor: f32) {
+        self.zoom = (self.zoom * factor).clamp(0.45, 3.0);
+    }
+
+    pub fn reset_zoom(&mut self) {
+        self.zoom = 1.0;
+        self.pan = Vec2::ZERO;
+    }
+
     fn grid(&self) -> f32 {
         self.zoom * 22.0
     }
 }
 
 pub enum Drag {
+    Segment {
+        index: usize,
+        start: Pos2,
+        steps: i32,
+    },
     Move {
         start: Point,
         delta: Point,
@@ -186,23 +198,69 @@ fn displayed_component<'a>(
     }
 }
 
-fn hit(editor: &Editor, painter: &Painter, t: Transform, pos: Pos2) -> Option<Item> {
+fn hit(
+    editor: &Editor,
+    painter: &Painter,
+    t: Transform,
+    pos: Pos2,
+    prefer_segment: bool,
+) -> Option<Item> {
     for (i, c) in editor.circuit.components.iter().enumerate().rev() {
-        if component_bounds(t, c, Point::default()).contains(pos)
-            || caption_bounds(painter, t, displayed_component(editor, i, c)).contains(pos)
-        {
+        if caption_bounds(painter, t, displayed_component(editor, i, c)).contains(pos) {
+            return Some(Item::Component(i));
+        }
+        if component_bounds(t, c, Point::default()).contains(pos) {
+            // The padded component bounds may cover a short wire leaving a pin.
+            if prefer_segment && editor.design() && matches!(editor.tool, Tool::Select) {
+                let item = wire_hit(&editor.circuit, t, pos);
+                if let Some(index) = segment_middle(&editor.circuit, t, pos, item) {
+                    let Wire(a, b) = editor.circuit.wires[index];
+                    let outward = |pin| t.screen(pin) - t.screen(c.at);
+                    if c.terminals().any(|pin| {
+                        (pin == a || pin == b) && (pos - t.screen(pin)).dot(outward(pin)) >= 0.0
+                    }) {
+                        return item;
+                    }
+                }
+            }
             return Some(Item::Component(i));
         }
     }
-    editor
-        .circuit
+    wire_hit(&editor.circuit, t, pos)
+}
+
+fn wire_hit(circuit: &Circuit, t: Transform, pos: Pos2) -> Option<Item> {
+    circuit
         .wires
         .iter()
         .enumerate()
         .rev()
-        .find_map(|(i, &w)| (segment_distance(t, w, pos) <= 5.0).then_some(i))
-        .and_then(|index| wiring::wire_path(&editor.circuit, index).into_iter().min())
-        .map(Item::Wire)
+        .map(|(i, &wire)| (segment_distance(t, wire, pos), i))
+        .filter(|&(distance, _)| distance <= 5.0)
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, index)| Item::Wire(index))
+}
+
+fn selection_item(circuit: &Circuit, item: Item) -> Item {
+    match item {
+        Item::Wire(index) => {
+            Item::Wire(wiring::wire_path(circuit, index).into_iter().min().unwrap())
+        }
+        other => other,
+    }
+}
+
+fn segment_middle(circuit: &Circuit, t: Transform, pos: Pos2, item: Option<Item>) -> Option<usize> {
+    let Some(Item::Wire(index)) = item else {
+        return None;
+    };
+    let Wire(a, b) = circuit.wires[index];
+    let start = t.screen(a);
+    let end = t.screen(b);
+    let length = start.distance(end);
+    let margin = 7.0_f32.min(length * 0.25);
+    let along = (pos - start).dot((end - start).normalized());
+    ((a.0 == b.0 || a.1 == b.1) && along > margin && along < length - margin).then_some(index)
 }
 
 fn segment_distance(t: Transform, wire: Wire, pos: Pos2) -> f32 {
@@ -297,12 +355,7 @@ fn apply_route_target(editor: &mut Editor, target: Target) {
             editor.notice.clear();
         }
         Tool::Wire(Some(start)) => {
-            let previous = editor
-                .route_corners
-                .last()
-                .copied()
-                .unwrap_or(start.point());
-            if target == start || (target.point() == previous && !editor.route_corners.is_empty()) {
+            if !can_finish_route(start, &editor.route_corners, target) {
                 editor.notice = "Choose a different point.".into();
             } else {
                 let corners = std::mem::take(&mut editor.route_corners);
@@ -321,6 +374,10 @@ fn apply_route_target(editor: &mut Editor, target: Target) {
         }
         _ => {}
     }
+}
+
+fn can_finish_route(start: Target, corners: &[Point], target: Target) -> bool {
+    target != start && corners.last() != Some(&target.point())
 }
 
 fn node_hit(editor: &Editor, t: Transform, pos: Pos2) -> Option<Item> {
@@ -362,7 +419,7 @@ fn segment_intersects(t: Transform, wire: Wire, rect: Rect) -> bool {
     near <= far
 }
 
-pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
+pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
     let (response, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
     editor.view.focus_id = Some(response.id);
     if std::mem::take(&mut editor.view.request_focus)
@@ -392,7 +449,6 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
         grid: editor.view.grid(),
     };
     let additive = ui.input(|i| i.modifiers.shift || i.modifiers.command);
-    editor.view.pointer = response.hover_pos().filter(|_| !additive);
     editor.view.cursor = response.hover_pos().map(|p| t.snap(p));
     if response.drag_started()
         || response.secondary_clicked()
@@ -405,12 +461,24 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
     } else {
         None
     };
-    let pointer = response.interact_pointer_pos();
-    if let Some(pos) = pointer {
+    let mut route_highlight = None;
+    if let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) {
         let point = t.snap(pos);
-        let item = hit(editor, &painter, t, pos);
         let target = target_at(&editor.circuit, t, point, pos);
-        let overlapping = if response.clicked()
+        let item = if response.clicked()
+            || response.secondary_clicked()
+            || (target.is_some() && matches!(editor.tool, Tool::Select) && editor.design())
+        {
+            hit(editor, &painter, t, pos, !response.secondary_clicked())
+        } else {
+            None
+        };
+        let select_target = || {
+            !additive
+                && pos.distance(t.screen(point)) <= 7.0
+                && segment_middle(&editor.circuit, t, pos, item).is_none()
+        };
+        let overlapping = if (response.clicked() || target.is_some())
             && editor.design()
             && matches!(editor.tool, Tool::Select | Tool::Wire(None))
             && !additive
@@ -420,7 +488,15 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
         } else {
             Vec::new()
         };
-        if overlapping.len() >= 2 {
+        if editor.design() && response.hover_pos().is_some() && editor.view.drag.is_none() {
+            route_highlight = target.filter(|&target| match editor.tool {
+                Tool::Wire(Some(start)) => can_finish_route(start, &editor.route_corners, target),
+                Tool::Wire(None) => overlapping.len() < 2,
+                Tool::Select => overlapping.len() < 2 && select_target(),
+                Tool::Place { .. } => false,
+            });
+        }
+        if response.clicked() && overlapping.len() >= 2 {
             if response.double_clicked() && overlapping.len() == 2 {
                 editor.notice = match editor
                     .try_change(|c| wiring::connect(c, overlapping[0], &[], overlapping[1]))
@@ -446,8 +522,7 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
             }
         } else if response.clicked()
             && matches!(editor.tool, Tool::Select)
-            && !additive
-            && pos.distance(t.screen(point)) <= 7.0
+            && select_target()
             && target.is_some()
         {
             apply_route_target(editor, target.unwrap());
@@ -488,11 +563,13 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
                     if !additive {
                         editor.selection.clear();
                     }
-                    if let Some(item) = if additive {
+                    if let Some(item) = (if additive {
                         node_hit(editor, t, pos).or(item)
                     } else {
                         item
-                    } {
+                    })
+                    .map(|item| selection_item(&editor.circuit, item))
+                    {
                         if !editor.selection.insert(item) {
                             editor.selection.remove(&item);
                         }
@@ -521,30 +598,54 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
         if editor.design() && matches!(editor.tool, Tool::Select) {
             if response.drag_started_by(egui::PointerButton::Primary) {
                 let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
-                editor.view.drag = Some(
-                    if let Some(item) =
-                        node_hit(editor, t, start).or_else(|| hit(editor, &painter, t, start))
-                    {
-                        if !editor.selection.contains(&item) {
-                            if !additive {
-                                editor.selection.clear();
-                            }
-                            editor.selection.insert(item);
+                let item = hit(editor, &painter, t, start, !additive);
+                let segment = (!additive)
+                    .then(|| segment_middle(&editor.circuit, t, start, item))
+                    .flatten();
+                let picked = if segment.is_some() {
+                    item
+                } else {
+                    node_hit(editor, t, start).or(item)
+                };
+                let selected_item = picked.map(|item| selection_item(&editor.circuit, item));
+                let move_group = editor.selection.len() > 1
+                    && selected_item.is_some_and(|item| editor.selection.contains(&item));
+                editor.view.drag = Some(if let Some(index) = segment.filter(|_| !move_group) {
+                    Drag::Segment {
+                        index,
+                        start,
+                        steps: 0,
+                    }
+                } else if let Some(item) = selected_item {
+                    if !editor.selection.contains(&item) {
+                        if !additive {
+                            editor.selection.clear();
                         }
-                        Drag::Move {
-                            start: t.snap(start),
-                            delta: Point::default(),
-                        }
-                    } else {
-                        Drag::Box {
-                            start,
-                            end: pos,
-                            additive,
-                        }
-                    },
-                );
+                        editor.selection.insert(item);
+                    }
+                    Drag::Move {
+                        start: t.snap(start),
+                        delta: Point::default(),
+                    }
+                } else {
+                    Drag::Box {
+                        start,
+                        end: pos,
+                        additive,
+                    }
+                });
             }
             match &mut editor.view.drag {
+                Some(Drag::Segment {
+                    index,
+                    start,
+                    steps,
+                }) => {
+                    let Wire(a, b) = editor.circuit.wires[*index];
+                    let delta = (pos - *start) / t.grid;
+                    *steps = (if a.1 == b.1 { delta.y } else { delta.x }).round() as i32;
+                    *steps = (*steps).clamp(-2 * LIMIT, 2 * LIMIT);
+                }
                 Some(Drag::Move { start, delta }) => {
                     *delta = Point(point.0 - start.0, point.1 - start.1)
                 }
@@ -553,16 +654,37 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) {
             }
         }
     }
+    if matches!(editor.view.drag, Some(Drag::Segment { .. }))
+        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    {
+        editor.view.drag = None;
+    }
     if response.drag_stopped_by(egui::PointerButton::Primary) {
         if let Some(drag) = editor.view.drag.take() {
             finish_drag(editor, &painter, t, drag);
         }
     }
-    draw(editor, &painter, rect, t);
+    if response.clicked() || editor.view.drag.is_some() {
+        route_highlight = None;
+    }
+    draw(editor, &painter, rect, t, route_highlight);
+    response
 }
 
 fn finish_drag(editor: &mut Editor, painter: &Painter, t: Transform, drag: Drag) {
     match drag {
+        Drag::Segment { index, steps, .. } => {
+            match wiring::slide_segment(&editor.circuit, index, steps) {
+                Ok((circuit, index)) => {
+                    editor.change(|c| *c = circuit);
+                    editor.selection.clear();
+                    editor
+                        .selection
+                        .insert(selection_item(&editor.circuit, Item::Wire(index)));
+                }
+                Err(error) => editor.notice = error,
+            }
+        }
         Drag::Move { delta, .. } => {
             let moved =
                 wiring::translated(&editor.circuit, &editor.selection, delta).and_then(|circuit| {
@@ -620,13 +742,13 @@ fn finish_drag(editor: &mut Editor, painter: &Painter, t: Transform, drag: Drag)
     }
 }
 
-fn pointer_is_near_node(editor: &Editor, t: Transform, point: Point) -> bool {
-    editor.view.pointer.is_some_and(|pos| {
-        pos.distance(t.screen(point)) <= 7.0 && target_at(&editor.circuit, t, point, pos).is_some()
-    })
-}
-
-fn draw(editor: &Editor, painter: &Painter, rect: Rect, t: Transform) {
+fn draw(
+    editor: &Editor,
+    painter: &Painter,
+    rect: Rect,
+    t: Transform,
+    route_highlight: Option<Target>,
+) {
     painter.rect_filled(rect, 0.0, t.palette.background);
     let first_x = rect.left() + (t.origin.x - rect.left()).rem_euclid(t.grid);
     let first_y = rect.top() + (t.origin.y - rect.top()).rem_euclid(t.grid);
@@ -639,15 +761,26 @@ fn draw(editor: &Editor, painter: &Painter, rect: Rect, t: Transform) {
         }
         x += t.grid;
     }
-    let preview = match editor.view.drag {
-        Some(Drag::Move { delta, .. }) => {
-            wiring::translated(&editor.circuit, &editor.selection, delta).ok()
+    let (preview, segment) = match editor.view.drag {
+        Some(Drag::Segment { index, steps, .. }) => {
+            wiring::slide_segment(&editor.circuit, index, steps)
+                .map_or((None, None), |(circuit, index)| {
+                    (Some(circuit), Some(index))
+                })
         }
-        _ => None,
+        Some(Drag::Move { delta, .. }) => (
+            wiring::translated(&editor.circuit, &editor.selection, delta).ok(),
+            None,
+        ),
+        _ => (None, None),
     };
     let circuit = preview.as_ref().unwrap_or(&editor.circuit);
     let highlights = diagnostic_highlights(editor, painter);
-    let selected_segments = wiring::selected_segments(&editor.circuit, &editor.selection);
+    let selected_segments = if let Some(index) = segment {
+        wiring::wire_path(circuit, index)
+    } else {
+        wiring::selected_segments(&editor.circuit, &editor.selection)
+    };
     for (i, &Wire(a, b)) in circuit.wires.iter().enumerate() {
         let item = Item::Wire(i);
         let color = if selected_segments.contains(&i) {
@@ -735,7 +868,8 @@ fn draw(editor: &Editor, painter: &Painter, rect: Rect, t: Transform) {
                 if let Some(start) = start {
                     let mut previous = start.point();
                     painter.circle_filled(t.screen(previous), 4.0, t.palette.selected);
-                    for next in editor.route_corners.iter().copied().chain([point]) {
+                    let end = route_highlight.map_or(point, Target::point);
+                    for next in editor.route_corners.iter().copied().chain([end]) {
                         painter.line_segment(
                             [t.screen(previous), t.screen(next)],
                             Stroke::new(1.5_f32, t.palette.selected),
@@ -746,26 +880,40 @@ fn draw(editor: &Editor, painter: &Painter, rect: Rect, t: Transform) {
                         painter.circle_filled(t.screen(corner), 2.5, t.palette.selected);
                     }
                 }
-                if editor
-                    .view
-                    .pointer
-                    .is_some_and(|pos| target_at(&editor.circuit, t, point, pos).is_some())
-                {
-                    painter.circle_stroke(
-                        t.screen(point),
-                        6.0,
-                        Stroke::new(2.0_f32, t.palette.selected),
-                    );
-                }
-            }
-            Tool::Select
-                if editor.design()
-                    && editor.view.drag.is_none()
-                    && pointer_is_near_node(editor, t, point) =>
-            {
-                painter.circle_stroke(t.screen(point), 6.0, Stroke::new(1.5_f32, t.palette.wire));
             }
             Tool::Select => {}
+        }
+    }
+    if let Some(target) = route_highlight {
+        let pos = t.screen(target.point());
+        let color = t.palette.selected;
+        if matches!(editor.tool, Tool::Select) {
+            painter.circle_stroke(pos, 6.0, Stroke::new(1.5_f32, t.palette.wire));
+        } else {
+            match target {
+                Target::Interior(index, _) => {
+                    let Wire(a, b) = circuit.wires[index];
+                    painter.line_segment([t.screen(a), t.screen(b)], Stroke::new(3.5_f32, color));
+                }
+                Target::Node(node, point) => {
+                    let links = circuit.connections.as_ref().unwrap();
+                    let segments = || circuit.wires.iter().zip(&links.wires);
+                    if segments().any(|(&wire, ids)| !ids.contains(&node) && wire.contains(point)) {
+                        for (&Wire(a, b), _) in segments().filter(|(_, ids)| ids.contains(&node)) {
+                            painter.line_segment(
+                                [t.screen(a), t.screen(b)],
+                                Stroke::new(3.5_f32, color),
+                            );
+                        }
+                    }
+                    if links.terminals.iter().flatten().any(|&id| id == node) {
+                        painter.circle(pos, 3.2, t.palette.background, Stroke::new(2.0_f32, color));
+                    } else {
+                        painter.circle_filled(pos, 3.6, color);
+                    }
+                }
+            }
+            painter.circle_stroke(pos, 6.0, Stroke::new(2.0_f32, color));
         }
     }
     if let Some(Drag::Box { start, end, .. }) = editor.view.drag {

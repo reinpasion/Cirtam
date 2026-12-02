@@ -1,7 +1,7 @@
 use crate::{
     simulation::{self, Run, Sample, Settings, State},
     simulation_ui,
-    wiring::{self, Target},
+    wiring::{self, Target, Transform},
 };
 use cirtam_core::topology::Node;
 use cirtam_core::{
@@ -11,9 +11,15 @@ use cirtam_core::{
     solver::Solution,
 };
 use eframe::egui::{self, Key};
-use std::{collections::HashSet, io::Write, path::PathBuf, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    io::Write,
+    path::PathBuf,
+    time::Duration,
+};
 
 const CIRCUIT_CLIPBOARD_MARKER: &str = "Cirtam circuit selection";
+const EDITOR_HISTORY_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
@@ -51,7 +57,7 @@ pub struct Editor {
     pub selection: HashSet<Item>,
     pub tool: Tool,
     pub route_corners: Vec<Point>,
-    clipboard: Option<Circuit>,
+    clipboard: Option<(Circuit, ClipboardAction)>,
     simulation: Simulation,
     sampling: Settings,
     trace: simulation_ui::TraceSelection,
@@ -59,15 +65,22 @@ pub struct Editor {
     last_solve: Option<Duration>,
     pub view: crate::canvas::View,
     pub notice: String,
-    undo: Vec<Circuit>,
-    redo: Vec<Circuit>,
+    undo: VecDeque<Circuit>,
+    redo: VecDeque<Circuit>,
     saved: Circuit,
     path: Option<PathBuf>,
     palette: Option<crate::palette::Search>,
+    dynamic_search: bool,
     search: String,
     details: Option<Details>,
     pending: Option<FileAction>,
     allow_close: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClipboardAction {
+    Cut,
+    Copy,
 }
 
 #[derive(Clone, Copy)]
@@ -94,13 +107,14 @@ impl Default for Editor {
             last_solve: None,
             view: Default::default(),
             notice: String::new(),
-            undo: Vec::new(),
-            redo: Vec::new(),
+            undo: VecDeque::new(),
+            redo: VecDeque::new(),
             saved: circuit,
             route_corners: Vec::new(),
             clipboard: None,
             path: None,
             palette: None,
+            dynamic_search: crate::load_dynamic_search(),
             search: String::new(),
             details: None,
             pending: None,
@@ -140,9 +154,16 @@ impl Editor {
     fn record_change(&mut self, old: Circuit) {
         if self.circuit != old {
             self.view.last_value_click = None;
-            self.undo.push(old);
+            Self::push_snapshot(&mut self.undo, old);
             self.redo.clear();
         }
+    }
+
+    fn push_snapshot(history: &mut VecDeque<Circuit>, circuit: Circuit) {
+        if history.len() == EDITOR_HISTORY_LIMIT {
+            history.pop_front();
+        }
+        history.push_back(circuit);
     }
 
     fn history(&mut self, redo: bool) {
@@ -151,8 +172,8 @@ impl Editor {
         } else {
             (&mut self.undo, &mut self.redo)
         };
-        if let Some(circuit) = from.pop() {
-            to.push(std::mem::replace(&mut self.circuit, circuit));
+        if let Some(circuit) = from.pop_back() {
+            Self::push_snapshot(to, std::mem::replace(&mut self.circuit, circuit));
             self.clear_interaction();
         }
     }
@@ -178,22 +199,14 @@ impl Editor {
         }
     }
 
-    fn orient(&mut self, orientation: impl Fn(u8) -> u8) {
+    fn orient(&mut self, transform: Transform) {
         if let Tool::Place { rotation, .. } = &mut self.tool {
-            *rotation = orientation(*rotation);
+            *rotation = transform.rotation(*rotation);
             self.view.request_focus = true;
             return;
         }
-        let mut rotated = self.circuit.clone();
-        for (i, part) in rotated.components.iter_mut().enumerate() {
-            if self.selection.contains(&Item::Component(i)) {
-                part.rotation = orientation(part.rotation);
-            }
-        }
-        let result = wiring::follow_nodes(&self.circuit, &mut rotated, &Default::default())
-            .and_then(|()| rotated.validate_geometry());
-        match result {
-            Ok(()) => self.change(|c| *c = rotated),
+        match wiring::transformed(&self.circuit, &self.selection, transform) {
+            Ok(transformed) => self.change(|c| *c = transformed),
             Err(error) => self.notice = error,
         }
     }
@@ -583,9 +596,9 @@ impl Editor {
     }
 
     fn execute_file_action(&mut self, action: FileAction) {
-        let (mut circuit, path) = match action {
+        let path = match action {
             FileAction::Close => return,
-            FileAction::New => (Circuit::default(), None),
+            FileAction::New => None,
             FileAction::Open => {
                 let Some(path) = rfd::FileDialog::new()
                     .add_filter("Cirtam circuit", &[CIRTAM_EXTENSION])
@@ -593,17 +606,26 @@ impl Editor {
                 else {
                     return;
                 };
-                match std::fs::read_to_string(&path)
-                    .map_err(|e| e.to_string())
-                    .and_then(|text| persistence::decode(&text))
-                {
-                    Ok(circuit) => (circuit, Some(path)),
-                    Err(error) => {
-                        self.notice = format!("Open failed. {error}");
-                        return;
-                    }
+                Some(path)
+            }
+        };
+        self.load_document(path);
+    }
+
+    fn load_document(&mut self, path: Option<PathBuf>) {
+        let mut circuit = if let Some(path) = &path {
+            match std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| persistence::decode(&text))
+            {
+                Ok(circuit) => circuit,
+                Err(error) => {
+                    self.notice = format!("Open failed. {error}");
+                    return;
                 }
             }
+        } else {
+            Circuit::default()
         };
         circuit.make_connections_explicit();
         self.saved = circuit.clone();
@@ -617,7 +639,10 @@ impl Editor {
     }
 
     fn place(&mut self, kind: Kind) {
-        self.tool = Tool::Place { kind, rotation: 0 };
+        self.tool = Tool::Place {
+            kind,
+            rotation: if kind == Kind::Ground { 1 } else { 0 },
+        };
         self.view.request_focus = true;
     }
 
@@ -637,7 +662,7 @@ impl Editor {
             || self
                 .selection
                 .iter()
-                .any(|item| matches!(item, Item::Component(_)))
+                .any(|item| matches!(item, Item::Component(_) | Item::Wire(_)))
     }
 
     fn other_keyboard_focus(&self, ctx: &egui::Context) -> bool {
@@ -648,31 +673,32 @@ impl Editor {
         })
     }
 
-    fn canvas_keys(&mut self, ctx: &egui::Context) {
-        let canvas_focused = ctx.memory(|memory| {
-            memory
-                .focused()
-                .is_some_and(|id| Some(id) == self.view.focus_id)
-        });
-        if self.palette.is_none() && self.pending.is_none() && canvas_focused && !self.routing() {
-            let text = ctx.input(|input| {
-                if input.modifiers.command
-                    || input.key_pressed(Key::Escape)
-                    || (self.design() && self.can_orient() && input.key_pressed(Key::R))
-                {
-                    return String::new();
-                }
-                input
-                    .events
-                    .iter()
-                    .filter_map(|event| match event {
-                        egui::Event::Text(text) => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect::<String>()
+    fn canvas_keys(&mut self, ctx: &egui::Context, over_canvas: bool) {
+        if self.dynamic_search
+            && over_canvas
+            && self.palette.is_none()
+            && !self.other_keyboard_focus(ctx)
+        {
+            let starts_search = ctx.input(|input| {
+                !input.modifiers.command
+                    && !input.key_pressed(Key::Escape)
+                    && !(self.design() && self.can_orient() && input.key_pressed(Key::R))
+                    && !self
+                        .selection
+                        .iter()
+                        .any(|item| matches!(item, Item::Component(_)))
+                    && !matches!(self.tool, Tool::Place { .. })
+                    && input
+                        .events
+                        .iter()
+                        .find_map(|event| match event {
+                            egui::Event::Text(text) => text.chars().next(),
+                            _ => None,
+                        })
+                        .is_some_and(char::is_alphabetic)
             });
-            if !text.trim().is_empty() {
-                self.palette = Some(crate::palette::Search::new(text));
+            if starts_search {
+                self.palette = Some(crate::palette::Search::new());
             }
         }
         if self.palette.is_none() {
@@ -681,7 +707,11 @@ impl Editor {
     }
 
     fn shortcuts(&mut self, ctx: &egui::Context) {
-        if self.other_keyboard_focus(ctx) || self.pending.is_some() {
+        if self.other_keyboard_focus(ctx)
+            || self.pending.is_some()
+            || matches!(self.view.drag, Some(crate::canvas::Drag::Segment { .. }))
+            || ctx.memory(|memory| memory.any_popup_open())
+        {
             return;
         }
         let pressed = |key| {
@@ -705,8 +735,16 @@ impl Editor {
         if !self.design() || self.routing() {
             return;
         }
+        let modifiers = ctx.input(|i| i.modifiers);
+        if !self.dynamic_search
+            && !modifiers.command
+            && pressed(Key::W)
+            && !matches!(self.tool, Tool::Wire(_))
+        {
+            self.tool = Tool::Wire(None);
+        }
         if pressed(Key::R) && self.can_orient() {
-            self.orient(|rotation| (rotation + 1) % 4);
+            self.orient(Transform::Rotate);
         }
         if pressed(Key::Delete) {
             self.delete();
@@ -717,7 +755,7 @@ impl Editor {
             i.events.iter().any(|event| matches!(event, egui::Event::Paste(text) if text == CIRCUIT_CLIPBOARD_MARKER)),
         ));
         if copy_event || (modifiers.command && pressed(Key::C)) {
-            self.copy(ctx);
+            self.copy_selection(ctx, ClipboardAction::Copy);
         }
         if paste_event || (modifiers.command && pressed(Key::V)) {
             self.paste();
@@ -725,11 +763,13 @@ impl Editor {
         if let Some(save_as) = ctx.input(|i| save_shortcut(&i.events)) {
             self.save(save_as);
         }
-        let (wire, history_z, history_y) = ctx.input(|input| {
+        let (cut, wire, history_z, history_y) = ctx.input(|input| {
+            let mut cut = false;
             let mut wire = false;
             let mut history_z = None;
             let mut history_y = false;
             for event in &input.events {
+                cut |= matches!(event, egui::Event::Cut);
                 if let egui::Event::Key {
                     key,
                     pressed: true,
@@ -740,6 +780,7 @@ impl Editor {
                 {
                     if modifiers.command {
                         match key {
+                            Key::X if !modifiers.shift && !modifiers.alt => cut = true,
                             Key::W if modifiers.shift && !modifiers.alt => wire = true,
                             Key::Z => {
                                 history_z.get_or_insert(modifiers.shift);
@@ -750,8 +791,11 @@ impl Editor {
                     }
                 }
             }
-            (wire, history_z, history_y)
+            (cut, wire, history_z, history_y)
         });
+        if cut {
+            self.copy_selection(ctx, ClipboardAction::Cut);
+        }
         if wire && !matches!(self.tool, Tool::Wire(_)) {
             self.tool = Tool::Wire(None);
         }
@@ -767,50 +811,132 @@ impl Editor {
     }
 
     fn top(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
+        egui::TopBottomPanel::top("menu-bar").show(ctx, |ui| {
+            let hover_fill = if ui.visuals().dark_mode {
+                egui::Color32::from_white_alpha(14)
+            } else {
+                egui::Color32::from_black_alpha(12)
+            };
+            ui.painter()
+                .rect_filled(ui.max_rect(), 0.0, ui.visuals().panel_fill);
+            ui.spacing_mut().button_padding = egui::vec2(8.0, 2.0);
+            let widgets = &mut ui.visuals_mut().widgets;
+            widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+            widgets.inactive.bg_stroke = egui::Stroke::NONE;
+            widgets.hovered.weak_bg_fill = hover_fill;
+            widgets.hovered.bg_stroke = egui::Stroke::NONE;
+            widgets.active.weak_bg_fill = hover_fill;
+            widgets.active.bg_stroke = egui::Stroke::NONE;
+            widgets.open.weak_bg_fill = hover_fill;
+            widgets.open.bg_stroke = egui::Stroke::NONE;
+            ui.horizontal(|ui| {
                 ui.strong("Cirtam");
-                ui.separator();
-                ui.add_enabled_ui(self.design() && !self.routing(), |ui| {
-                    if ui.button("New").clicked() {
-                        self.file_action(FileAction::New);
+                ui.menu_button("File", |ui| {
+                    ui.add_enabled_ui(self.design() && !self.routing(), |ui| {
+                        if ui.button("New").clicked() { self.file_action(FileAction::New); ui.close_menu(); }
+                        if ui.button("Open\tCtrl+O").clicked() { self.file_action(FileAction::Open); ui.close_menu(); }
+                        if ui.button("Save\tCtrl+S").clicked() { self.save(false); ui.close_menu(); }
+                        if ui.button("Save As\tCtrl+Shift+S").clicked() { self.save(true); ui.close_menu(); }
+                    });
+                });
+                ui.menu_button("Edit", |ui| {
+                    ui.add_enabled_ui(self.design() && !self.routing(), |ui| {
+                        if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo\tCtrl+Z")).clicked() { self.history(false); ui.close_menu(); }
+                        if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo\tCtrl+Shift+Z / Ctrl+Y")).clicked() { self.history(true); ui.close_menu(); }
+                        ui.separator();
+                        let copyable = self.selection.iter().any(|item| !matches!(item, Item::Node(_)));
+                        if ui.add_enabled(copyable, egui::Button::new("Cut\tCtrl+X")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Cut); ui.close_menu(); }
+                        if ui.add_enabled(copyable, egui::Button::new("Copy\tCtrl+C")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Copy); ui.close_menu(); }
+                        if ui.add_enabled(self.clipboard.is_some(), egui::Button::new("Paste\tCtrl+V")).clicked() { self.paste(); ui.close_menu(); }
+                        if ui.add_enabled(!self.selection.is_empty(), egui::Button::new("Delete\tDel")).clicked() { self.delete(); ui.close_menu(); }
+                        if let Some(&Item::Node(node)) = self.selection.iter().next().filter(|_| self.selection.len() == 1) {
+                            if ui.button("Simplify bend").on_hover_text("Treat two segments as one wire and keep the bend in place").clicked() {
+                                let mut simplified = self.circuit.clone();
+                                if wiring::simplify(&mut simplified, node) {
+                                    self.change(|c| *c = simplified);
+                                    self.selection.clear();
+                                    self.notice.clear();
+                                } else {
+                                    self.notice = "Simplify requires exactly two wire segments and no component terminal at the node.".into();
+                                }
+                                ui.close_menu();
+                            }
+                        }
+                        ui.separator();
+                        ui.add_enabled_ui(self.can_orient(), |ui| {
+                            if ui.button("Rotate\tR").clicked() { self.orient(Transform::Rotate); ui.close_menu(); }
+                            ui.menu_button("Mirror", |ui| {
+                                if ui.button("Horizontal (left ↔ right)").clicked() { self.orient(Transform::MirrorHorizontal); ui.close_menu(); }
+                                if ui.button("Vertical (up ↔ down)").clicked() { self.orient(Transform::MirrorVertical); ui.close_menu(); }
+                            });
+                        });
+                    });
+                });
+                ui.menu_button("View", |ui| {
+                    if ui.button("Zoom In").clicked() { self.view.zoom_by(1.2); ui.close_menu(); }
+                    if ui.button("Zoom Out").clicked() { self.view.zoom_by(1.0 / 1.2); ui.close_menu(); }
+                    if ui.button("Reset Zoom").clicked() { self.view.reset_zoom(); ui.close_menu(); }
+                });
+                ui.menu_button("Simulation", |ui| {
+                    let paused = self.active_run().is_some_and(|run| run.snapshot.state == State::Paused);
+                    if ui.add_enabled(self.design() || paused, egui::Button::new(if paused { "Resume\tSpace" } else { "Run\tSpace" })).clicked() { self.run(); ui.close_menu(); }
+                    if let Simulation::Active(run) = &mut self.simulation {
+                        if ui.add_enabled(run.snapshot.state == State::Running && !run.pause_pending, egui::Button::new("Pause")).clicked() { run.pause(); ui.close_menu(); }
                     }
-                    if ui.button("Open").clicked() {
-                        self.file_action(FileAction::Open);
-                    }
-                    if ui.button("Save").clicked() {
-                        self.save(false);
-                    }
-                    if ui.button("Save as").clicked() {
-                        self.save(true);
-                    }
+                    if ui.add_enabled(!self.design(), egui::Button::new("Stop\tEsc")).clicked() { self.stop(); ui.close_menu(); }
                     ui.separator();
-                    if ui
-                        .add_enabled(!self.undo.is_empty(), egui::Button::new("Undo"))
-                        .clicked()
-                    {
-                        self.history(false);
+                    ui.selectable_value(&mut self.sampling.mode, simulation::Mode::Timed, "Timed mode");
+                    ui.selectable_value(&mut self.sampling.mode, simulation::Mode::Live, "Live mode");
+                });
+                ui.menu_button("Preferences", |ui| {
+                    let mut dark = ctx.theme() == egui::Theme::Dark;
+                    if ui.checkbox(&mut dark, "Dark mode").changed() {
+                        ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
+                        if let Err(error) = crate::save_theme(dark) { self.notice = format!("Theme preference could not be saved. {error}"); }
                     }
-                    if ui
-                        .add_enabled(!self.redo.is_empty(), egui::Button::new("Redo"))
-                        .clicked()
-                    {
-                        self.history(true);
+                    if ui.checkbox(&mut self.dynamic_search, "Dynamic Search").changed() {
+                        self.palette = None;
+                        if let Err(error) = crate::save_dynamic_search(self.dynamic_search) { self.notice = format!("Dynamic Search preference could not be saved. {error}"); }
                     }
                 });
+            });
+        });
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(matches!(self.tool, Tool::Select), "Select")
+                    .clicked()
+                {
+                    self.tool = Tool::Select;
+                }
+                if ui
+                    .add_enabled(
+                        self.design() && !self.routing(),
+                        egui::Button::new("Wire").selected(matches!(self.tool, Tool::Wire(_))),
+                    )
+                    .clicked()
+                {
+                    self.tool = Tool::Wire(None);
+                }
+                ui.separator();
                 let paused = self
                     .active_run()
                     .is_some_and(|run| run.snapshot.state == State::Paused);
                 if ui
-                    .add_enabled(self.design() || paused, egui::Button::new("Run"))
+                    .add_enabled(
+                        self.design() || paused,
+                        egui::Button::new(if paused { "Resume" } else { "Run" }),
+                    )
                     .clicked()
                 {
                     self.run();
                 }
                 if let Simulation::Active(run) = &mut self.simulation {
-                    let can_pause = run.snapshot.state == State::Running && !run.pause_pending;
                     if ui
-                        .add_enabled(can_pause, egui::Button::new("Pause"))
+                        .add_enabled(
+                            run.snapshot.state == State::Running && !run.pause_pending,
+                            egui::Button::new("Pause"),
+                        )
                         .clicked()
                     {
                         run.pause();
@@ -822,48 +948,68 @@ impl Editor {
                 {
                     self.stop();
                 }
-                let mut dark = ctx.theme() == egui::Theme::Dark;
-                if ui.toggle_value(&mut dark, "Dark mode").changed() {
-                    ctx.set_theme(if dark {
-                        egui::Theme::Dark
-                    } else {
-                        egui::Theme::Light
-                    });
-                    if let Err(error) = crate::save_theme(dark) {
-                        self.notice = format!("Theme preference could not be saved. {error}");
-                    }
-                }
             });
-            if self.design() {
-                simulation_ui::settings(ui, &mut self.sampling);
-                ui.horizontal_wrapped(|ui| {
-                    ui.add_enabled_ui(!self.routing(), |ui| self.design_tools(ui));
-                });
-            }
+            ui.add_enabled_ui(self.design(), |ui| {
+                simulation_ui::settings(ui, &mut self.sampling)
+            });
         });
     }
 
-    fn copy(&mut self, ctx: &egui::Context) {
+    fn copy_selection(&mut self, ctx: &egui::Context, action: ClipboardAction) {
         let copy = wiring::copy(&self.circuit, &self.selection);
+        let cutting = action == ClipboardAction::Cut;
         if copy.components.is_empty() && copy.wires.is_empty() {
-            self.notice = "Select components or wires to copy.".into();
-        } else {
-            self.clipboard = Some(copy);
-            ctx.copy_text(CIRCUIT_CLIPBOARD_MARKER.into());
-            self.notice = "Selection copied.".into();
+            self.notice = if cutting {
+                "Select components or wires to cut."
+            } else {
+                "Select components or wires to copy."
+            }
+            .into();
+            return;
         }
+        if cutting {
+            if let Err(error) = copy.validate_geometry() {
+                self.notice = error;
+                return;
+            }
+            let items = self
+                .selection
+                .iter()
+                .copied()
+                .filter(|item| !matches!(item, Item::Node(_)))
+                .collect();
+            if let Err(error) = self.try_change(|c| {
+                wiring::delete(c, &items)?;
+                c.validate_geometry()
+            }) {
+                self.notice = error;
+                return;
+            }
+            self.selection.clear();
+            self.details = None;
+        }
+        self.clipboard = Some((copy, action));
+        ctx.copy_text(CIRCUIT_CLIPBOARD_MARKER.into());
+        self.notice = if cutting {
+            "Selection cut."
+        } else {
+            "Selection copied."
+        }
+        .into();
     }
 
     fn paste(&mut self) {
-        let Some(copy) = &self.clipboard else {
+        let Some((copy, action)) = &self.clipboard else {
             self.notice = "Copy components or wires first.".into();
             return;
         };
         let mut pasted = self.circuit.clone();
         let first_component = pasted.components.len();
         let result = wiring::paste(&mut pasted, copy).and_then(|items| {
-            for component in &mut pasted.components[first_component..] {
-                crate::resistance::resample(component)?;
+            if *action == ClipboardAction::Copy {
+                for component in &mut pasted.components[first_component..] {
+                    crate::resistance::resample(component)?;
+                }
             }
             Ok(items)
         });
@@ -883,88 +1029,6 @@ impl Editor {
                 self.notice.clear();
             }
             Err(error) => self.notice = error,
-        }
-    }
-
-    fn design_tools(&mut self, ui: &mut egui::Ui) {
-        if ui
-            .selectable_label(matches!(self.tool, Tool::Select), "Select")
-            .clicked()
-        {
-            self.tool = Tool::Select;
-        }
-        if ui
-            .selectable_label(matches!(self.tool, Tool::Wire(_)), "Wire")
-            .on_hover_text(if cfg!(target_os = "macos") {
-                "⌘⇧W"
-            } else {
-                "Ctrl+Shift+W"
-            })
-            .clicked()
-            && !matches!(self.tool, Tool::Wire(_))
-        {
-            self.tool = Tool::Wire(None);
-        }
-        ui.add_enabled_ui(self.can_orient(), |ui| {
-            if ui.button("Rotate (R)").clicked() {
-                self.orient(|rotation| (rotation + 1) % 4);
-            }
-            ui.menu_button("Mirror", |ui| {
-                // All current symbols are symmetric across their terminal axis.
-                // Reflections therefore fit in the existing four orientations.
-                if ui.button("Horizontal (left ↔ right)").clicked() {
-                    self.orient(|rotation| (6 - rotation) % 4);
-                    ui.close_menu();
-                }
-                if ui.button("Vertical (up ↔ down)").clicked() {
-                    self.orient(|rotation| (4 - rotation) % 4);
-                    ui.close_menu();
-                }
-            });
-        });
-        let copyable = self
-            .selection
-            .iter()
-            .any(|item| !matches!(item, Item::Node(_)));
-        if ui
-            .add_enabled(copyable, egui::Button::new("Copy"))
-            .clicked()
-        {
-            self.copy(ui.ctx());
-        }
-        if ui
-            .add_enabled(self.clipboard.is_some(), egui::Button::new("Paste"))
-            .clicked()
-        {
-            self.paste();
-        }
-        if let Some(&Item::Node(node)) = self
-            .selection
-            .iter()
-            .next()
-            .filter(|_| self.selection.len() == 1)
-        {
-            if ui
-                .button("Simplify bend")
-                .on_hover_text("Treat two segments as one wire and keep the bend in place")
-                .clicked()
-            {
-                let mut simplified = self.circuit.clone();
-                if wiring::simplify(&mut simplified, node) {
-                    self.change(|c| *c = simplified);
-                    self.selection.clear();
-                    self.notice.clear();
-                } else {
-                    self.notice = "Simplify requires exactly two wire segments and no component terminal at the node.".into();
-                }
-            }
-        }
-        if ui
-            .add_enabled(!self.selection.is_empty(), egui::Button::new("Delete"))
-            .on_hover_text("Delete selected objects. A selected connection node is disconnected.")
-            .clicked()
-        {
-            self.delete();
         }
     }
 
@@ -1177,29 +1241,42 @@ impl Editor {
         ctx.request_repaint_after(crate::telemetry::SAMPLE_INTERVAL);
         self.status(ctx);
         self.sidebar(ctx);
-        let workspace = egui::CentralPanel::default()
-            .show(ctx, |ui| crate::canvas::show(self, ui))
-            .response
-            .rect;
+        let panel = egui::CentralPanel::default().show(ctx, |ui| crate::canvas::show(self, ui));
+        let workspace = panel.response.rect;
+        let canvas = panel.inner;
         if let Simulation::Active(run) = &self.simulation {
             self.trace
                 .show(ctx, workspace, &self.circuit, &run.snapshot);
         }
         self.diagnostics_window(ctx, workspace);
         self.details_window(ctx);
+        let menu_open = ctx.memory(|memory| memory.any_popup_open());
+        let search_field = if self.pending.is_none()
+            && !self.routing()
+            && !menu_open
+            && !ctx.input(|input| input.pointer.any_down())
+            && !crate::palette::other_input_has_focus(&canvas)
+            && ctx.rect_contains_pointer(canvas.layer_id, canvas.interact_rect)
+        {
+            ctx.pointer_hover_pos()
+                .and_then(|pos| crate::palette::field_rect(canvas.interact_rect, pos))
+        } else {
+            None
+        };
         if !had_keyboard_focus {
-            self.canvas_keys(ctx);
-        }
-        if self.pending.is_some() {
-            self.palette = None;
+            self.canvas_keys(ctx, search_field.is_some());
         }
         let design = self.design();
         if let Some(search) = &mut self.palette {
-            match search.show(ctx, design) {
+            let outcome = search_field.map_or(crate::palette::Outcome::Close(None), |field| {
+                search.show(&canvas, field, design)
+            });
+            match outcome {
                 crate::palette::Outcome::Keep => {}
                 crate::palette::Outcome::Close(action) => {
+                    search.surrender_focus(ctx);
                     self.palette = None;
-                    self.view.request_focus = true;
+                    ctx.request_repaint();
                     if let Some(action) = action {
                         self.activate(action);
                     }
@@ -1338,6 +1415,35 @@ mod interaction_tests {
     use super::*;
     use cirtam_core::solver;
 
+    #[test]
+    fn placement_defaults_ground_to_pin_up_and_other_parts_to_zero() {
+        let mut editor = Editor::default();
+        editor.place(Kind::Ground);
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Ground,
+                rotation: 1
+            }
+        ));
+        editor.place(Kind::Resistor);
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Resistor,
+                rotation: 0
+            }
+        ));
+        editor.activate(crate::palette::Action::Place(Kind::Ground));
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Ground,
+                rotation: 1
+            }
+        ));
+    }
+
     fn frame(
         editor: &mut Editor,
         ctx: &egui::Context,
@@ -1362,6 +1468,43 @@ mod interaction_tests {
             physical_key: None,
             pressed: true,
             repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    fn click_text(editor: &mut Editor, ctx: &egui::Context, needle: &str) -> egui::FullOutput {
+        let output = frame(editor, ctx, vec![]);
+        let position = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing clickable text {needle}"));
+        frame(editor, ctx, vec![egui::Event::PointerMoved(position)]);
+        frame(editor, ctx, vec![primary_button(position, true)]);
+        frame(editor, ctx, vec![primary_button(position, false)])
+    }
+
+    fn has_rect_fill_at(
+        output: &egui::FullOutput,
+        position: egui::Pos2,
+        fill: egui::Color32,
+    ) -> bool {
+        output.shapes.iter().any(|shape| match &shape.shape {
+            egui::Shape::Rect(rect) => rect.rect.contains(position) && rect.fill == fill,
+            _ => false,
+        })
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
             modifiers: egui::Modifiers::NONE,
         }
     }
@@ -1400,6 +1543,19 @@ mod interaction_tests {
                 egui::Shape::Text(text) if text.galley.job.text == expected
             )
         })
+    }
+
+    fn text_rect(output: &egui::FullOutput, expected: &str) -> egui::Rect {
+        output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == expected => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("missing text {expected}"))
     }
 
     fn wait_for_run(editor: &mut Editor, ready: impl Fn(&Run) -> bool) {
@@ -1783,31 +1939,492 @@ mod interaction_tests {
     }
 
     #[test]
-    fn canvas_typing_activates_wire_and_escape_dismisses_search() {
+    fn canvas_typing_opens_filtered_search_without_clicking() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
+        editor.dynamic_search = true;
+        editor.view.request_focus = false;
         frame(&mut editor, &ctx, vec![]);
+        let hover = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(500.0, 350.0))],
+        );
+        assert!(ctx.memory(|memory| memory.focused().is_none()));
+        assert!(editor.palette.is_none());
+        assert!(!shows_text(&hover, "Search…"));
+        assert_eq!(hover.platform_output.cursor_icon, egui::CursorIcon::Default);
+        frame(&mut editor, &ctx, vec![egui::Event::Text("1".into())]);
+        assert!(editor.palette.is_none());
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![key(Key::W), egui::Event::Text("w".into())],
+        );
+        assert!(editor.palette.is_some());
+        assert!(shows_text(&output, "w"));
+        assert_eq!(output.platform_output.cursor_icon, egui::CursorIcon::None);
+        let input = ctx.memory(|memory| memory.focused()).unwrap();
+        let field_text = text_rect(&output, "w");
+        assert_eq!(
+            output
+                .shapes
+                .iter()
+                .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Wire"))
+                .count(),
+            2,
+            "Wire should appear in the toolbar and search results"
+        );
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(530.0, 400.0)),
+                key(Key::I),
+                egui::Event::Text("i".into()),
+            ],
+        );
+        assert!(shows_text(&output, "wi"));
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(input));
+        assert_eq!(
+            text_rect(&output, "wi").min - field_text.min,
+            egui::vec2(30.0, 50.0)
+        );
+        let output = frame(&mut editor, &ctx, vec![key(Key::Enter)]);
+        assert!(matches!(editor.tool, Tool::Wire(None)));
+        assert!(editor.palette.is_none());
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::Default
+        );
+
+        let mut source = Component::new(Kind::Voltage, Point(0, 0));
+        source.label = "Supply".into();
+        source.value = 10.0;
+        wiring::add_component(&mut editor.circuit, source).unwrap();
+        let output = frame(&mut editor, &ctx, vec![]);
+        let caption = text_rect(&output, "Supply · 10 V").center();
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(caption),
+                key(Key::R),
+                egui::Event::Text("r".into()),
+            ],
+        );
+        assert!(editor.palette.is_some());
+        let output = frame(&mut editor, &ctx, vec![key(Key::Escape)]);
+        assert!(editor.palette.is_none());
+        assert!(matches!(editor.tool, Tool::Wire(None)));
+        assert!(!shows_text(&output, "Search…"));
+        assert_eq!(
+            output.platform_output.cursor_icon,
+            egui::CursorIcon::Default
+        );
+    }
+
+    #[test]
+    fn dynamic_search_setting_controls_wire_shortcut_and_search() {
+        let ctx = egui::Context::default();
+        let center = egui::pos2(500.0, 350.0);
+        let mut editor = Editor::default();
+        editor.dynamic_search = false;
+        frame(&mut editor, &ctx, vec![]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                key(Key::W),
+                egui::Event::Text("w".into()),
+            ],
+        );
+        assert!(matches!(editor.tool, Tool::Wire(None)));
+        assert!(editor.palette.is_none());
+
+        editor.tool = Tool::Select;
+        editor.dynamic_search = true;
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(center)]);
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![key(Key::W), egui::Event::Text("w".into())],
+        );
+        assert!(editor.palette.is_some());
+        assert!(shows_text(&output, "w"));
+    }
+
+    #[test]
+    fn dynamic_search_is_blocked_for_selection_and_placement_until_cancelled() {
+        let ctx = egui::Context::default();
+        let center = egui::pos2(500.0, 350.0);
+        let mut editor = Editor::default();
+        editor.dynamic_search = true;
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        editor.selection.insert(Item::Component(0));
+        frame(&mut editor, &ctx, vec![]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                key(Key::W),
+                egui::Event::Text("w".into()),
+            ],
+        );
+        assert!(editor.palette.is_none());
+        assert!(matches!(editor.tool, Tool::Select));
+
+        editor.selection.clear();
+        editor.place(Kind::Capacitor);
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(center)]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![key(Key::W), egui::Event::Text("w".into())],
+        );
+        assert!(editor.palette.is_none());
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Capacitor,
+                ..
+            }
+        ));
+        frame(&mut editor, &ctx, vec![key(Key::Escape)]);
+        assert!(matches!(editor.tool, Tool::Select));
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(center)]);
         frame(
             &mut editor,
             &ctx,
             vec![key(Key::W), egui::Event::Text("w".into())],
         );
         assert!(editor.palette.is_some());
+    }
+
+    #[test]
+    fn rotate_keeps_priority_over_dynamic_search_for_selected_component() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.dynamic_search = true;
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        editor.selection.insert(Item::Component(0));
+        frame(&mut editor, &ctx, vec![]);
         frame(
             &mut editor,
             &ctx,
-            vec![key(Key::I), egui::Event::Text("i".into())],
+            vec![
+                egui::Event::PointerMoved(egui::pos2(500.0, 350.0)),
+                key(Key::R),
+                egui::Event::Text("r".into()),
+            ],
+        );
+        assert_eq!(editor.circuit.components[0].rotation, 1);
+        assert!(editor.palette.is_none());
+        let off_ctx = egui::Context::default();
+        let mut off = Editor::default();
+        off.dynamic_search = false;
+        wiring::add_component(
+            &mut off.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        off.selection.insert(Item::Component(0));
+        frame(&mut off, &off_ctx, vec![]);
+        frame(
+            &mut off,
+            &off_ctx,
+            vec![key(Key::R), egui::Event::Text("r".into())],
+        );
+        assert_eq!(off.circuit.components[0].rotation, 1);
+        assert!(off.palette.is_none());
+    }
+
+    #[test]
+    fn menus_route_undo_zoom_and_simulation_mode_to_existing_state() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        editor.change(|circuit| circuit.components[0].value = 2000.0);
+        let edit_menu = click_text(&mut editor, &ctx, "Edit");
+        let menu_highlight = if ctx.style().visuals.dark_mode {
+            egui::Color32::from_white_alpha(14)
+        } else {
+            egui::Color32::from_black_alpha(12)
+        };
+        assert!(has_rect_fill_at(
+            &edit_menu,
+            text_rect(&edit_menu, "Edit").center(),
+            menu_highlight
+        ));
+        click_text(&mut editor, &ctx, "Undo");
+        assert_eq!(editor.circuit.components[0].value, 1000.0);
+        assert_eq!(editor.redo.len(), 1);
+
+        click_text(&mut editor, &ctx, "View");
+        click_text(&mut editor, &ctx, "Zoom In");
+        assert!(editor.view.zoom_percent() > 100.0);
+
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Live mode");
+        assert!(matches!(editor.sampling.mode, simulation::Mode::Live));
+    }
+
+    #[test]
+    fn menu_hover_highlight_is_theme_aware() {
+        for theme in [egui::Theme::Light, egui::Theme::Dark] {
+            let ctx = egui::Context::default();
+            ctx.set_theme(theme);
+            let mut editor = Editor::default();
+            frame(&mut editor, &ctx, vec![]);
+            frame(&mut editor, &ctx, vec![]);
+            let file_pos = text_rect(&frame(&mut editor, &ctx, vec![]), "File").center();
+            let hover_fill = if theme == egui::Theme::Dark {
+                egui::Color32::from_white_alpha(14)
+            } else {
+                egui::Color32::from_black_alpha(12)
+            };
+            let hovered = frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(file_pos)]);
+            assert!(has_rect_fill_at(&hovered, file_pos, hover_fill));
+        }
+    }
+
+    #[test]
+    fn edit_menu_rotate_and_mirror_work_while_dynamic_search_is_enabled() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.dynamic_search = true;
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        editor.selection.insert(Item::Component(0));
+        click_text(&mut editor, &ctx, "Edit");
+        click_text(&mut editor, &ctx, "Rotate");
+        assert_eq!(editor.circuit.components[0].rotation, 1);
+        click_text(&mut editor, &ctx, "Edit");
+        click_text(&mut editor, &ctx, "Mirror");
+        click_text(&mut editor, &ctx, "Horizontal");
+        assert_eq!(editor.circuit.components[0].rotation, 1);
+        editor.dynamic_search = false;
+        click_text(&mut editor, &ctx, "Edit");
+        click_text(&mut editor, &ctx, "Mirror");
+        click_text(&mut editor, &ctx, "Vertical");
+        assert_eq!(editor.circuit.components[0].rotation, 3);
+        assert!(editor.palette.is_none());
+    }
+
+    #[test]
+    fn canvas_typing_respects_panel_boundaries_and_text_focus() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let canvas = egui::pos2(500.0, 350.0);
+        let output = frame(&mut editor, &ctx, vec![]);
+        for outside in [
+            egui::pos2(20.0, 350.0),
+            egui::pos2(500.0, 10.0),
+            egui::pos2(500.0, 690.0),
+        ] {
+            frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(canvas)]);
+            frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(outside)]);
+            frame(&mut editor, &ctx, vec![egui::Event::Text("w".into())]);
+            assert!(editor.palette.is_none(), "pointer at {outside:?}");
+        }
+
+        let field = text_rect(&output, "Search components").center();
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(canvas),
+                egui::Event::Text("r".into()),
+            ],
+        );
+        assert!(editor.palette.is_some());
+        for pressed in [true, false] {
+            frame(
+                &mut editor,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(field),
+                    primary_button(field, pressed),
+                ],
+            );
+        }
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(canvas)]);
+        frame(&mut editor, &ctx, vec![egui::Event::Text("w".into())]);
+        assert_eq!(editor.search, "w");
+        assert!(editor.palette.is_none());
+    }
+
+    #[test]
+    fn canvas_search_yields_to_unsaved_dialog() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        frame(&mut editor, &ctx, vec![]);
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(500.0, 350.0)),
+                egui::Event::Text("w".into()),
+            ],
+        );
+        assert!(shows_text(&output, "w"));
+        editor.pending = Some(FileAction::New);
+        let output = frame(&mut editor, &ctx, vec![egui::Event::Text("i".into())]);
+        assert!(!shows_text(&output, "wi"));
+        assert!(editor.palette.is_none());
+        let output = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&output, "Unsaved circuit"));
+    }
+
+    #[test]
+    fn canvas_search_stays_inside_edges_and_leaving_resets_it() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        editor.dynamic_search = true;
+        frame(&mut editor, &ctx, vec![]);
+        let canvas = ctx
+            .read_response(editor.view.focus_id.unwrap())
+            .unwrap()
+            .interact_rect;
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(canvas.center()),
+                egui::Event::Text("w".into()),
+            ],
+        );
+        let input = ctx.memory(|memory| memory.focused()).unwrap();
+        for corner in [
+            canvas.left_top(),
+            canvas.right_top(),
+            canvas.left_bottom(),
+            canvas.right_bottom(),
+        ] {
+            let pointer = corner + (canvas.center() - corner).normalized() * 2.0;
+            let output = frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(pointer)]);
+            let field = crate::palette::field_rect(canvas, pointer).unwrap();
+            assert!(canvas.contains_rect(field));
+            assert!(field.contains_rect(text_rect(&output, "w")));
+            let wire = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.job.text == "Wire" && canvas.contains(text.pos) =>
+                    {
+                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()))
+                    }
+                    _ => None,
+                })
+                .expect("Wire result is inside the canvas");
+            assert!(canvas.contains_rect(wire));
+            assert!(!field.intersects(wire));
+        }
+        for leave in [
+            egui::Event::PointerMoved(canvas.left_center() - egui::vec2(2.0, 0.0)),
+            egui::Event::PointerGone,
+        ] {
+            let output = frame(&mut editor, &ctx, vec![leave]);
+            assert!(editor.palette.is_none());
+            assert_ne!(output.platform_output.cursor_icon, egui::CursorIcon::None);
+            assert_ne!(ctx.memory(|memory| memory.focused()), Some(input));
+            let output = frame(
+                &mut editor,
+                &ctx,
+                vec![egui::Event::PointerMoved(canvas.center())],
+            );
+            assert!(editor.palette.is_none());
+            assert!(!shows_text(&output, "Search…"));
+            let output = frame(&mut editor, &ctx, vec![egui::Event::Text("c".into())]);
+            assert!(editor.palette.is_some());
+            assert!(shows_text(&output, "c"));
+        }
+    }
+
+    #[test]
+    fn canvas_search_arrows_keep_selection_on_move_and_canvas_remains_interactive() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        frame(&mut editor, &ctx, vec![]);
+        let center = ctx
+            .read_response(editor.view.focus_id.unwrap())
+            .unwrap()
+            .rect
+            .center();
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                key(Key::R),
+                egui::Event::Text("r".into()),
+            ],
+        );
+        frame(&mut editor, &ctx, vec![key(Key::ArrowDown)]);
+        frame(&mut editor, &ctx, vec![key(Key::ArrowDown)]);
+        frame(&mut editor, &ctx, vec![key(Key::ArrowUp)]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(center + egui::vec2(20.0, 30.0))],
         );
         frame(&mut editor, &ctx, vec![key(Key::Enter)]);
-        assert!(matches!(editor.tool, Tool::Wire(None)));
-        assert!(editor.palette.is_none());
-
-        frame(&mut editor, &ctx, vec![]);
-        frame(&mut editor, &ctx, vec![egui::Event::Text("run".into())]);
-        assert!(editor.palette.is_some());
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Resistor,
+                ..
+            }
+        ));
+        frame(&mut editor, &ctx, vec![primary_button(center, true)]);
+        frame(&mut editor, &ctx, vec![primary_button(center, false)]);
+        assert_eq!(editor.circuit.components[0].at, Point(0, 0));
         frame(&mut editor, &ctx, vec![key(Key::Escape)]);
-        assert!(editor.palette.is_none());
-        assert!(matches!(editor.tool, Tool::Wire(None)));
+
+        let before = center - egui::vec2(25.0, 0.0);
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(before)]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                primary_button(center, true),
+            ],
+        );
+        frame(&mut editor, &ctx, vec![primary_button(center, false)]);
+        assert!(editor.selection.contains(&Item::Component(0)));
+
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(before)]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(center),
+                primary_button(center, true),
+            ],
+        );
+        let end = center + egui::vec2(44.0, 0.0);
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(end)]);
+        frame(&mut editor, &ctx, vec![primary_button(end, false)]);
+        assert_eq!(editor.circuit.components[0].at, Point(2, 0));
     }
 
     #[test]
@@ -1830,6 +2447,17 @@ mod interaction_tests {
         editor.tool = Tool::Wire(Some(start));
         editor.route_corners = vec![Point(2, 2), Point(4, 2)];
         frame(&mut editor, &ctx, vec![]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                egui::Event::PointerMoved(egui::pos2(500.0, 350.0)),
+                key(Key::W),
+                egui::Event::Text("w".into()),
+            ],
+        );
+        assert!(editor.palette.is_none());
+        assert!(editor.routing());
         frame(&mut editor, &ctx, vec![key(Key::Escape)]);
         assert!(matches!(editor.tool, Tool::Select));
         assert!(editor.route_corners.is_empty());
@@ -1845,6 +2473,51 @@ mod interaction_tests {
         assert!(editor.circuit.wires.is_empty());
         editor.history(true);
         assert_eq!(editor.circuit, completed);
+    }
+
+    #[test]
+    fn editor_history_caps_snapshots_and_clears_redo_on_new_edit() {
+        let mut editor = Editor::default();
+        let mut source = Component::new(Kind::Voltage, Point(0, 0));
+        source.value = 0.0;
+        wiring::add_component(&mut editor.circuit, source).unwrap();
+
+        for value in 1..=105 {
+            editor.change(|c| c.components[0].value = f64::from(value));
+        }
+        assert_eq!(editor.undo.len(), 100);
+
+        for value in (5..105).rev() {
+            editor.history(false);
+            assert_eq!(editor.circuit.components[0].value, f64::from(value));
+        }
+        editor.history(false);
+        assert_eq!(editor.circuit.components[0].value, 5.0);
+        assert!(editor.undo.is_empty());
+        assert_eq!(editor.redo.len(), 100);
+
+        for value in 6..=105 {
+            editor.history(true);
+            assert_eq!(editor.circuit.components[0].value, f64::from(value));
+        }
+        assert_eq!(editor.undo.len(), 100);
+        assert!(editor.redo.is_empty());
+
+        editor.history(false);
+        editor
+            .try_change(|c| {
+                c.components[0].value = 200.0;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(editor.undo.len(), 100);
+        assert!(editor.redo.is_empty());
+        editor.history(true);
+        assert_eq!(editor.circuit.components[0].value, 200.0);
+        editor.history(false);
+        assert_eq!(editor.circuit.components[0].value, 104.0);
+        editor.history(true);
+        assert_eq!(editor.circuit.components[0].value, 200.0);
     }
 
     #[test]
@@ -1879,7 +2552,7 @@ mod interaction_tests {
         // Copy a legacy resistor with tolerance and no sample.
         editor.circuit.components[0].actual_ohms = None;
         editor.selection.insert(Item::Component(0));
-        editor.copy(&egui::Context::default());
+        editor.copy_selection(&egui::Context::default(), ClipboardAction::Copy);
         editor.paste();
         let pasted = editor.circuit.components[1].actual_ohms.unwrap();
         assert!((19_000.0..=21_000.0).contains(&pasted));
@@ -1956,6 +2629,269 @@ mod interaction_tests {
             editor.circuit.connections.as_ref().unwrap().terminals[0],
             editor.circuit.connections.as_ref().unwrap().terminals[1]
         );
+    }
+
+    fn command_key(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn cut_undo_redo_and_paste_preserve_a_wired_selection() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            ..Editor::default()
+        };
+        editor.circuit.make_connections_explicit();
+        let resistor = &mut editor.circuit.components[1];
+        resistor.ratings.tolerance_percent = Some(5.0);
+        resistor.ratings.power_watts = Some(0.25);
+        resistor.actual_ohms = Some(1007.25);
+        let original = editor.circuit.clone();
+        editor
+            .selection
+            .extend((0..original.components.len()).map(Item::Component));
+        editor
+            .selection
+            .extend((0..original.wires.len()).map(Item::Wire));
+
+        frame(&mut editor, &ctx, vec![]);
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::Cut, command_key(Key::X)],
+        );
+        assert_eq!(output.platform_output.commands.iter().filter(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == CIRCUIT_CLIPBOARD_MARKER)
+        }).count(), 1);
+        assert_eq!(editor.notice, "Selection cut.");
+        assert!(editor.selection.is_empty());
+        assert!(editor.circuit.components.is_empty() && editor.circuit.wires.is_empty());
+        assert_eq!(editor.undo.len(), 1);
+        let empty = editor.circuit.clone();
+
+        frame(&mut editor, &ctx, vec![command_key(Key::Z)]);
+        assert_eq!(editor.circuit, original);
+        frame(&mut editor, &ctx, vec![command_key(Key::Y)]);
+        assert_eq!(editor.circuit, empty);
+
+        frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::Paste(CIRCUIT_CLIPBOARD_MARKER.into())],
+        );
+        assert_eq!(editor.circuit.components, original.components);
+        assert_eq!(editor.circuit.wires, original.wires);
+        assert_eq!(
+            wiring::counts(&editor.circuit)
+                .into_values()
+                .collect::<HashSet<_>>(),
+            wiring::counts(&original)
+                .into_values()
+                .collect::<HashSet<_>>()
+        );
+        let pasted = solver::solve(&editor.circuit).unwrap();
+        let before = solver::solve(&original).unwrap();
+        for (actual, expected) in pasted.readings.iter().zip(before.readings) {
+            assert!((actual.voltage - expected.voltage).abs() < 1e-10);
+            assert_eq!(actual.current, expected.current);
+        }
+    }
+
+    #[test]
+    fn focused_details_field_handles_cut() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 0)),
+        )
+        .unwrap();
+        editor.selection.insert(Item::Component(0));
+        editor.open_details(0, true);
+        let original = editor.circuit.clone();
+        frame(&mut editor, &ctx, vec![]);
+        assert!(editor.other_keyboard_focus(&ctx));
+        frame(&mut editor, &ctx, vec![command_key(Key::A)]);
+        let output = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::Cut, command_key(Key::X)],
+        );
+        assert!(editor.details.as_ref().unwrap().value.is_empty());
+        assert!(output.platform_output.commands.iter().any(|command| {
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "1000")
+        }));
+        assert_eq!(editor.circuit, original);
+        assert!(editor.clipboard.is_none());
+        assert!(editor.undo.is_empty());
+    }
+
+    #[test]
+    fn cut_menu_keeps_existing_clipboard_on_junction_only_or_failed_cut() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            ..Editor::default()
+        };
+        editor.circuit.make_connections_explicit();
+        editor.selection.insert(Item::Component(0));
+        click_text(&mut editor, &ctx, "Edit");
+        click_text(&mut editor, &ctx, "Cut");
+        assert_eq!(editor.circuit.components.len(), 5);
+        let clipboard = editor.clipboard.clone();
+        let after_cut = editor.circuit.clone();
+
+        let (&node, _) = wiring::counts(&editor.circuit)
+            .iter()
+            .find(|(_, (_, count))| *count > 2)
+            .unwrap();
+        editor.selection.insert(Item::Node(node));
+        frame(&mut editor, &ctx, vec![command_key(Key::X)]);
+        assert_eq!(editor.circuit, after_cut);
+        assert_eq!(editor.undo.len(), 1);
+        assert!(editor.clipboard == clipboard);
+
+        editor.selection.insert(Item::Component(0));
+        // Force geometry validation after deletion to fail on an unselected wire.
+        editor.circuit.wires[0].1 = editor.circuit.wires[0].0;
+        let invalid = editor.circuit.clone();
+        editor.copy_selection(&ctx, ClipboardAction::Cut);
+        assert_eq!(editor.circuit, invalid);
+        assert_eq!(editor.undo.len(), 1);
+        assert!(editor.clipboard == clipboard);
+    }
+
+    #[test]
+    fn group_transforms_keep_divider_geometry_polarity_and_readings() {
+        use cirtam_core::circuit::Wire;
+
+        let mut original =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        original.make_connections_explicit();
+        let (&bend, _) = wiring::counts(&original)
+            .iter()
+            .find(|(_, (point, _))| *point == Point(-6, -5))
+            .unwrap();
+        assert!(wiring::simplify(&mut original, bend));
+        let readings = solver::solve(&original).unwrap().readings;
+        let selection: HashSet<_> = (0..original.components.len())
+            .map(Item::Component)
+            .chain((0..original.wires.len()).map(Item::Wire))
+            .collect();
+
+        let cases: [(Transform, fn(Point) -> Point); 3] = [
+            (Transform::Rotate, |Point(x, y)| Point(4 - y, x - 1)),
+            (Transform::MirrorHorizontal, |Point(x, y)| Point(5 - x, y)),
+            (Transform::MirrorVertical, |Point(x, y)| Point(x, 2 - y)),
+        ];
+        for (transform, map) in cases {
+            let ctx = egui::Context::default();
+            let mut editor = Editor {
+                circuit: original.clone(),
+                selection: selection.clone(),
+                ..Editor::default()
+            };
+            match transform {
+                Transform::Rotate => {
+                    frame(&mut editor, &ctx, vec![]);
+                    frame(&mut editor, &ctx, vec![key(Key::R)]);
+                }
+                Transform::MirrorHorizontal | Transform::MirrorVertical => {
+                    click_text(&mut editor, &ctx, "Edit");
+                    click_text(&mut editor, &ctx, "Mirror");
+                    let direction = match transform {
+                        Transform::MirrorHorizontal => "Horizontal",
+                        _ => "Vertical",
+                    };
+                    click_text(&mut editor, &ctx, direction);
+                }
+            }
+            let moved = editor.circuit.clone();
+            assert_eq!(moved.connections, original.connections);
+            assert_eq!(
+                moved.wires,
+                original
+                    .wires
+                    .iter()
+                    .map(|&Wire(a, b)| Wire(map(a), map(b)))
+                    .collect::<Vec<_>>()
+            );
+            for (before, after) in original.components.iter().zip(&moved.components) {
+                assert_eq!(after.at, map(before.at));
+                assert!(before.terminals().map(map).eq(after.terminals()));
+            }
+            for (actual, expected) in solver::solve(&moved)
+                .unwrap()
+                .readings
+                .iter()
+                .zip(&readings)
+            {
+                assert_eq!(actual.voltage, expected.voltage);
+                assert_eq!(actual.current, expected.current);
+                assert_eq!(actual.resistor_power, expected.resistor_power);
+            }
+            assert_eq!(editor.undo.len(), 1);
+            editor.history(false);
+            assert_eq!(editor.circuit, original);
+            editor.history(true);
+            assert_eq!(editor.circuit, moved);
+        }
+        let mut circuit = original.clone();
+        for _ in 0..4 {
+            circuit = wiring::transformed(&circuit, &selection, Transform::Rotate).unwrap();
+        }
+        assert_eq!(circuit, original);
+    }
+
+    #[test]
+    fn partial_transform_keeps_moving_terminal_ids_and_fixed_source_wiring_connected() {
+        let mut circuit =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        circuit.make_connections_explicit();
+        let selection = HashSet::from([Item::Component(0), Item::Wire(0)]);
+        let links = circuit.connections.as_ref().unwrap();
+        let moved = wiring::transformed(&circuit, &selection, Transform::Rotate).unwrap();
+        assert_eq!(
+            moved.connections.as_ref().unwrap().terminals,
+            links.terminals
+        );
+        assert_eq!(moved.components[1..], circuit.components[1..]);
+        assert_eq!(moved.wires[1..circuit.wires.len()], circuit.wires[1..]);
+        let before = solver::solve(&circuit).unwrap();
+        let after = solver::solve(&moved).unwrap();
+        for (actual, expected) in after.readings.iter().zip(before.readings) {
+            assert!((actual.voltage - expected.voltage).abs() < 1e-10);
+            assert!(
+                (actual.current.unwrap_or_default() - expected.current.unwrap_or_default()).abs()
+                    < 1e-10
+            );
+        }
+    }
+
+    #[test]
+    fn transform_outside_the_grid_keeps_circuit_and_history() {
+        use cirtam_core::circuit::Wire;
+
+        let mut editor = Editor::default();
+        editor.circuit = Circuit {
+            wires: vec![Wire(Point(99_998, 0), Point(99_998, 8))],
+            ..Circuit::default()
+        };
+        editor.circuit.make_connections_explicit();
+        editor.selection.insert(Item::Wire(0));
+        let before = editor.circuit.clone();
+        editor.orient(Transform::Rotate);
+        assert_eq!(editor.circuit, before);
+        assert!(editor.selection.contains(&Item::Wire(0)));
+        assert!(editor.undo.is_empty());
+        assert!(!editor.notice.is_empty());
     }
 
     #[test]
@@ -2157,11 +3093,16 @@ mod interaction_tests {
     }
 
     #[test]
-    fn rotate_shortcut_changes_preview_and_escape_cancels_placement() {
+    fn canvas_typing_keeps_rotate_shortcut_for_placement_and_selection() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
         editor.place(Kind::Voltage);
         frame(&mut editor, &ctx, vec![]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(egui::pos2(500.0, 350.0))],
+        );
         frame(
             &mut editor,
             &ctx,
@@ -2176,8 +3117,36 @@ mod interaction_tests {
         ));
         assert!(editor.palette.is_none());
         assert!(editor.circuit.components.is_empty());
-        frame(&mut editor, &ctx, vec![key(Key::Escape)]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![
+                key(Key::Escape),
+                egui::Event::Key {
+                    key: Key::R,
+                    physical_key: None,
+                    pressed: false,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
         assert!(matches!(editor.tool, Tool::Select));
+
+        wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Voltage, Point(0, 0)),
+        )
+        .unwrap();
+        editor.selection.insert(Item::Component(0));
+        frame(&mut editor, &ctx, vec![]);
+        frame(
+            &mut editor,
+            &ctx,
+            vec![key(Key::R), egui::Event::Text("r".into())],
+        );
+        assert_eq!(editor.circuit.components[0].rotation, 1);
+        assert!(editor.palette.is_none());
     }
 
     #[test]
@@ -2300,6 +3269,126 @@ mod interaction_tests {
                 .unwrap()
                 .as_nanos()
         ))
+    }
+
+    #[test]
+    fn opening_overlapping_legacy_wires_preserves_dc_readings() {
+        use cirtam_core::circuit::Wire;
+
+        let mut source = Component::new(Kind::Current, Point(-2, 0));
+        source.value = 0.002;
+        let mut load = Component::new(Kind::Resistor, Point(0, -2));
+        load.rotation = 3;
+        load.value = 1000.0;
+        let ground = Component::new(Kind::Ground, Point(2, 0));
+        let legacy = Circuit {
+            components: vec![source, load, ground],
+            // The 65 nested wires span 1 through 65 segments. Both hot
+            // terminals are interior to the longest wire on y = -4 - x.
+            wires: (-34..=30)
+                .map(|x| {
+                    let (a, b) = (Point(x, -4 - x), Point(31, -35));
+                    if x % 2 == 0 {
+                        Wire(a, b)
+                    } else {
+                        Wire(b, a)
+                    }
+                })
+                .collect(),
+            connections: None,
+        };
+        assert_eq!(legacy.wires.len(), 65);
+        let before = solver::solve(&legacy).unwrap();
+        assert_eq!(before.readings[0].voltage, -2.0);
+        assert_eq!(before.readings[1].voltage, 2.0);
+        assert_eq!(before.readings[1].current, Some(0.002));
+        assert_eq!(before.readings[1].resistor_power, Some(0.004));
+
+        let path = temp_crtm_path("overlapping-legacy-wires");
+        std::fs::write(&path, persistence::encode(&legacy).unwrap()).unwrap();
+        let mut editor = Editor::default();
+        editor.load_document(Some(path.clone()));
+        let converted = editor.circuit.clone();
+        assert!(editor.path.is_some(), "{}", editor.notice);
+        assert!(editor.save(false), "{}", editor.notice);
+        let mut reopened = Editor::default();
+        reopened.load_document(Some(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+
+        assert_eq!(reopened.circuit, converted);
+        assert!(converted.connections.is_some());
+        for circuit in [&converted, &reopened.circuit] {
+            let solved = solver::solve(circuit).unwrap_or_else(|diagnostics| {
+                panic!("{} explicit segments: {diagnostics:?}", circuit.wires.len());
+            });
+            assert_eq!(circuit.wires.len(), 3);
+            assert_eq!(solved.readings.len(), before.readings.len());
+            for (actual, expected) in solved.readings.iter().zip(&before.readings) {
+                assert_eq!(actual.voltage, expected.voltage);
+                assert_eq!(actual.current, expected.current);
+                assert_eq!(actual.resistor_power, expected.resistor_power);
+            }
+        }
+    }
+
+    #[test]
+    fn opening_staggered_legacy_overlaps_stays_within_solver_limit() {
+        use cirtam_core::circuit::Wire;
+
+        let original = include_str!("../../../examples/current-load.crtm");
+        let mut legacy = persistence::decode(original).unwrap();
+        legacy.wires.splice(
+            0..1,
+            (0..2045).map(|i| {
+                let x = -4 + 2 * i;
+                Wire(Point(x, -2), Point(x + 3, -2))
+            }),
+        );
+        assert_eq!(legacy.wires.len(), 2048);
+        let before = solver::solve(&legacy).unwrap();
+
+        let path = temp_crtm_path("staggered-legacy-overlaps");
+        std::fs::write(&path, persistence::encode(&legacy).unwrap()).unwrap();
+        let mut editor = Editor::default();
+        editor.load_document(Some(path.clone()));
+        assert!(editor.path.is_some(), "{}", editor.notice);
+        assert!(editor.save(false), "{}", editor.notice);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        let mut reopened = Editor::default();
+        reopened.load_document(Some(path.clone()));
+        std::fs::remove_file(&path).unwrap();
+
+        assert!(saved.contains("\"version\": 2"));
+        assert_eq!(reopened.circuit, editor.circuit);
+        let links = editor.circuit.connections.as_ref().unwrap();
+        let load_terminal = links.terminals[1][0];
+        assert_eq!(
+            links
+                .wires
+                .iter()
+                .flatten()
+                .filter(|&&node| node == load_terminal)
+                .count(),
+            2
+        );
+        for circuit in [&editor.circuit, &reopened.circuit] {
+            assert_eq!(circuit.wires.len(), 6);
+            let solved = solver::solve(circuit).unwrap();
+            assert_eq!(solved.readings.len(), before.readings.len());
+            for (actual, expected) in solved.readings.iter().zip(&before.readings) {
+                assert_eq!(actual.voltage, expected.voltage);
+                assert_eq!(actual.current, expected.current);
+            }
+        }
+        println!(
+            "{} legacy segments became {}. Source: {} V, {} A. Load: {} V, {} A.",
+            legacy.wires.len(),
+            editor.circuit.wires.len(),
+            before.readings[0].voltage,
+            before.readings[0].current.unwrap(),
+            before.readings[1].voltage,
+            before.readings[1].current.unwrap()
+        );
     }
 
     #[test]

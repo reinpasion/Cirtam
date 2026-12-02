@@ -1,0 +1,20 @@
+{
+  "format": "cirtam",
+  "version": 2,
+  "circuit": {
+    "components": [
+      {"kind": "Resistor", "at": [-4, 0], "rotation": 0, "label": "R1", "value": 1000},
+      {"kind": "Capacitor", "at": [0, -4], "rotation": 1, "label": "C1", "value": 0.00001}
+    ],
+    "wires": [
+      [[-2, 0], [0, 0]],
+      [[0, 0], [2, 0]],
+      [[0, -2], [0, 0]],
+      [[0, 0], [0, 2]]
+    ],
+    "connections": {
+      "terminals": [[10, 11], [20, 21]],
+      "wires": [[11, 12], [12, 13], [21, 22], [22, 23]]
+    }
+  }
+}

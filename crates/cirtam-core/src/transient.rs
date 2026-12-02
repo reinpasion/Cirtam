@@ -3,6 +3,10 @@
 //! The model stores physical quantities only. A step implementation chooses
 //! its integration method without changing the saved circuit or this state.
 
+use crate::circuit::{Circuit, Kind};
+use crate::diagnostics::{Diagnostic, Location};
+use crate::solver::{self, Solution};
+
 /// Fixed timestep for a transient run, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransientConfig {
@@ -18,14 +22,142 @@ impl TransientConfig {
     }
 }
 
-/// Per-run transient state. A new run starts at `t = 0`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// Per-run transient state. A new run starts at `t = 0` with 0 V across each capacitor.
+///
+/// Capacitor history is keyed by the zero-based index in the run circuit's
+/// `Circuit::components`. Keep the component order fixed for the run.
+#[derive(Clone, Debug, PartialEq)]
 pub struct TransientState {
     pub time_seconds: f64,
+    capacitor_voltages: Vec<Option<f64>>,
 }
 
 impl TransientState {
-    pub fn initial() -> Self {
-        Self { time_seconds: 0.0 }
+    pub fn initial(circuit: &Circuit) -> Self {
+        Self {
+            time_seconds: 0.0,
+            capacitor_voltages: circuit
+                .components
+                .iter()
+                .map(|component| (component.kind == Kind::Capacitor).then_some(0.0))
+                .collect(),
+        }
     }
+
+    /// Returns the previous voltage (terminal 1 minus terminal 2) for a capacitor.
+    /// Non-capacitor and out-of-range indices return `None`.
+    pub fn capacitor_voltage(&self, index: usize) -> Option<f64> {
+        self.capacitor_voltages.get(index).copied().flatten()
+    }
+
+    /// Solves at current time plus one fixed timestep using Backward Euler.
+    /// Pass the run circuit used to initialize this state and the run's fixed timestep.
+    /// Readings follow circuit component order. On error, the state is unchanged.
+    pub fn step_backward_euler(
+        &mut self,
+        circuit: &Circuit,
+        config: TransientConfig,
+    ) -> Result<Solution, Vec<Diagnostic>> {
+        let config = TransientConfig::new(config.timestep_seconds)
+            .map_err(|error| vec![Diagnostic::serious(None, error)])?;
+        let next_time = self.time_seconds + config.timestep_seconds;
+        if !next_time.is_finite() || next_time <= self.time_seconds {
+            return Err(vec![Diagnostic::serious(
+                None,
+                "The next transient time must be finite and greater than the current time.",
+            )]);
+        }
+
+        let solution = solver::solve_linear(circuit, Some((self, config, next_time)))?;
+        let mut next_state = self.clone();
+        for (index, (component, reading)) in circuit
+            .components
+            .iter()
+            .zip(&solution.readings)
+            .enumerate()
+        {
+            if component.kind == Kind::Capacitor {
+                next_state
+                    .commit_capacitor_voltage(index, reading.voltage)
+                    .map_err(|error| vec![error])?;
+            }
+        }
+        next_state.time_seconds = next_time;
+        *self = next_state;
+        Ok(solution)
+    }
+
+    /// Calculates the Backward Euler companion terms using the run circuit and
+    /// previous voltage. The caller can evaluate them repeatedly before a solve.
+    pub fn backward_euler_capacitor(
+        &self,
+        circuit: &Circuit,
+        config: TransientConfig,
+        index: usize,
+    ) -> Result<CapacitorCompanion, Diagnostic> {
+        let location = Some(Location::Component(index));
+        let invalid_index =
+            || Diagnostic::serious(location, "No transient capacitor at this component index.");
+        let previous_voltage = self.capacitor_voltage(index).ok_or_else(invalid_index)?;
+        let capacitor = circuit
+            .components
+            .get(index)
+            .filter(|component| component.kind == Kind::Capacitor)
+            .ok_or_else(invalid_index)?;
+        capacitor
+            .kind
+            .check_value(capacitor.value)
+            .map_err(|error| Diagnostic::serious(location, error))?;
+        let config = TransientConfig::new(config.timestep_seconds)
+            .map_err(|error| Diagnostic::serious(None, error))?;
+        let conductance_siemens = capacitor.value / config.timestep_seconds;
+        let history_current_amps = -conductance_siemens * previous_voltage;
+        if conductance_siemens == 0.0
+            || !conductance_siemens.is_finite()
+            || !history_current_amps.is_finite()
+        {
+            return Err(Diagnostic::serious(
+                location,
+                "The Backward Euler capacitor terms exceed the numeric range.",
+            ));
+        }
+        Ok(CapacitorCompanion {
+            conductance_siemens,
+            history_current_amps,
+        })
+    }
+
+    /// Records the finite terminal 1 minus terminal 2 voltage after a successful solve.
+    pub fn commit_capacitor_voltage(
+        &mut self,
+        index: usize,
+        voltage: f64,
+    ) -> Result<(), Diagnostic> {
+        let location = Some(Location::Component(index));
+        let previous_voltage = self
+            .capacitor_voltages
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                Diagnostic::serious(location, "No transient capacitor at this component index.")
+            })?;
+        if !voltage.is_finite() {
+            return Err(Diagnostic::serious(
+                location,
+                "The solved capacitor voltage must be finite.",
+            ));
+        }
+        *previous_voltage = voltage;
+        Ok(())
+    }
+}
+
+/// Backward Euler terms for `i_next = G * v_next + i_history`, where voltage
+/// is terminal 1 minus terminal 2 and positive current flows from 1 to 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CapacitorCompanion {
+    /// `G = C / dt`.
+    pub conductance_siemens: f64,
+    /// Signed current offset `i_history = -G * v_previous`.
+    pub history_current_amps: f64,
 }

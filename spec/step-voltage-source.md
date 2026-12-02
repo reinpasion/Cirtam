@@ -2,10 +2,9 @@
 
 A step voltage source is an independent ideal voltage source whose terminal
 voltage changes from one specified level to another at the start of a transient
-run. Cirtam 0.0.7 adds editor controls, input validation, and `.crtm`
-persistence. Transient solving follows in later roadmap milestones, so a circuit
-containing a step voltage source reports an unsupported-analysis diagnostic
-instead of a DC result. Cirtam 0.0.6 defined the model and its reference case.
+run. The desktop editor supports placement, value validation, and `.crtm`
+persistence. The core transient step samples the waveform at the end of its
+timestep.
 
 ## Parameters
 
@@ -66,11 +65,9 @@ no separate delay parameter in 0.0.7.
 
 ## Analysis availability
 
-Cirtam 0.0.7 supports placement, wiring, editing, and persistence but not
-transient solving. Running a circuit that contains a step voltage source reports
-a serious unsupported-analysis diagnostic at that source and asks the user to
-remove it. The other independent DC voltage and current sources keep their
-existing DC behavior.
+Cirtam 0.0.12 supports step voltage sources in repeated core Backward Euler
+steps. Desktop Run samples DC operating points and reports an
+unsupported-analysis diagnostic for a circuit containing a step voltage source.
 
 ## Capacitor reference case
 

@@ -351,6 +351,229 @@ pub fn translated(
     Ok(moved)
 }
 
+#[derive(Clone, Copy)]
+pub enum Transform {
+    Rotate,
+    MirrorHorizontal,
+    MirrorVertical,
+}
+
+impl Transform {
+    pub fn rotation(self, rotation: u8) -> u8 {
+        match self {
+            Self::Rotate => (rotation + 1) % 4,
+            Self::MirrorHorizontal => (6 - rotation) % 4,
+            Self::MirrorVertical => (4 - rotation) % 4,
+        }
+    }
+}
+
+pub fn transformed(
+    circuit: &Circuit,
+    selection: &HashSet<Item>,
+    transform: Transform,
+) -> Result<Circuit, String> {
+    let mut moved = circuit.clone();
+    if let Some(&Item::Component(index)) = selection.iter().next().filter(|_| selection.len() == 1)
+    {
+        let part = &mut moved.components[index];
+        part.rotation = transform.rotation(part.rotation);
+        follow_nodes(circuit, &mut moved, &HashMap::new())?;
+        moved.validate_geometry()?;
+        return Ok(moved);
+    }
+
+    let segments = selected_segments(circuit, selection);
+    let links = circuit.connections.as_ref().unwrap();
+    let selected_part = |index| selection.contains(&Item::Component(index));
+    let selected_end =
+        |index, node| segments.contains(&index) || selection.contains(&Item::Node(node));
+    let component_points = circuit
+        .components
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| selected_part(*index))
+        .flat_map(|(_, part)| std::iter::once(part.at).chain(part.terminals()));
+    let wire_points = circuit.wires.iter().zip(&links.wires).enumerate().flat_map(
+        |(index, (&Wire(a, b), &[start, end]))| {
+            [(start, a), (end, b)]
+                .into_iter()
+                .filter(move |&(node, _)| selected_end(index, node))
+                .map(|(_, point)| point)
+        },
+    );
+    let Some([left, top, right, bottom]) = bounds(component_points.chain(wire_points)) else {
+        return Ok(moved);
+    };
+    let (x, y) = (left + right, top + bottom);
+    // For mixed parity, round in opposite directions as the odd span swaps axes.
+    let round_up = x.rem_euclid(2);
+    let translate_x = (x + y + round_up).div_euclid(2);
+    let translate_y = (y - x + round_up).div_euclid(2);
+    let map = |Point(px, py)| match transform {
+        Transform::Rotate => Point(translate_x - py, translate_y + px),
+        Transform::MirrorHorizontal => Point(x - px, py),
+        Transform::MirrorVertical => Point(px, y - py),
+    };
+
+    let mut moving_terminals = HashSet::new();
+    let mut fixed_terminals = HashSet::new();
+    for (index, terminals) in links.terminals.iter().enumerate() {
+        let nodes = if selected_part(index) {
+            &mut moving_terminals
+        } else {
+            &mut fixed_terminals
+        };
+        nodes.extend(terminals.iter().copied());
+    }
+    let mut fixed = fixed_terminals.clone();
+    for (index, endpoints) in links.wires.iter().enumerate() {
+        fixed.extend(
+            endpoints
+                .iter()
+                .copied()
+                .filter(|&node| !selected_end(index, node)),
+        );
+    }
+    let mut allocator = None;
+    let mut splits = HashMap::new();
+    let mut terminal_swaps = HashMap::new();
+    let mut bridges = Vec::new();
+    let mut move_end = |node: &mut Node, from: Point, to: Point| -> Result<(), String> {
+        if from != to && fixed.contains(node) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = splits.entry(*node) {
+                let moved_id = allocator
+                    .get_or_insert_with(|| links.node_allocator())
+                    .allocate()?;
+                entry.insert(moved_id);
+                bridges.push((Wire(from, to), [*node, moved_id]));
+                // A terminal keeps its ID when the fixed side has only wire ends.
+                if moving_terminals.contains(node) && !fixed_terminals.contains(node) {
+                    terminal_swaps.extend([(*node, moved_id), (moved_id, *node)]);
+                }
+            }
+            *node = splits[node];
+        }
+        Ok(())
+    };
+    let output = moved.connections.as_mut().unwrap();
+    for (index, (part, terminals)) in moved
+        .components
+        .iter_mut()
+        .zip(&mut output.terminals)
+        .enumerate()
+    {
+        if selected_part(index) {
+            let old = &circuit.components[index];
+            part.at = map(old.at);
+            part.rotation = transform.rotation(old.rotation);
+            for ((from, to), node) in old.terminals().zip(part.terminals()).zip(terminals) {
+                if !(-100_000..=100_000).contains(&to.0) || !(-100_000..=100_000).contains(&to.1) {
+                    return Err("A transformed terminal would be outside the grid.".into());
+                }
+                move_end(node, from, to)?;
+            }
+        }
+    }
+    for (index, (Wire(a, b), [start, end])) in
+        moved.wires.iter_mut().zip(&mut output.wires).enumerate()
+    {
+        for (point, node) in [(a, start), (b, end)] {
+            if selected_end(index, *node) {
+                let to = map(*point);
+                move_end(node, *point, to)?;
+                *point = to;
+            }
+        }
+    }
+    for (wire, ids) in bridges {
+        add_wire(&mut moved, wire, ids);
+    }
+    if !terminal_swaps.is_empty() {
+        let links = moved.connections.as_mut().unwrap();
+        for node in links
+            .terminals
+            .iter_mut()
+            .flatten()
+            .chain(links.wires.iter_mut().flatten())
+        {
+            if let Some(&replacement) = terminal_swaps.get(node) {
+                *node = replacement;
+            }
+        }
+    }
+    moved.validate_geometry()?;
+    Ok(moved)
+}
+
+pub fn slide_segment(
+    circuit: &Circuit,
+    index: usize,
+    steps: i32,
+) -> Result<(Circuit, usize), String> {
+    let mut moved = circuit.clone();
+    if steps == 0 {
+        return Ok((moved, index));
+    }
+    let links = circuit.connections.as_ref().unwrap();
+    let Wire(a, b) = circuit.wires[index];
+    let horizontal = a.1 == b.1;
+    debug_assert!(horizontal || a.0 == b.0);
+    let delta = if horizontal {
+        Point(0, steps)
+    } else {
+        Point(steps, 0)
+    };
+    let output = moved.connections.as_mut().unwrap();
+    let mut allocator = None;
+    let mut collapsed = Vec::new();
+    for (end, point) in [a, b].into_iter().enumerate() {
+        let node = links.wires[index][end];
+        let destination = point.offset(delta);
+        let neighbor = links
+            .wires
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i != index)
+            .find_map(|(i, ids)| ids.iter().position(|&id| id == node).map(|side| (i, side)));
+        let terminal = links.terminals.iter().flatten().any(|&id| id == node);
+        // Only invisible bends can move with a neighboring segment.
+        if let Some((i, side)) = neighbor.filter(|_| links.bends.contains(&node)) {
+            let Wire(p, q) = circuit.wires[i];
+            if if horizontal { p.0 == q.0 } else { p.1 == q.1 } {
+                if destination == [p, q][1 - side] {
+                    output.wires[index][end] = links.wires[i][1 - side];
+                    output.bends.remove(&node);
+                    collapsed.push(i);
+                } else {
+                    let mut points = [p, q];
+                    points[side] = destination;
+                    moved.wires[i] = Wire(points[0], points[1]);
+                }
+                continue;
+            }
+        }
+        if terminal || neighbor.is_some() {
+            let bend = allocator
+                .get_or_insert_with(|| links.node_allocator())
+                .allocate()?;
+            output.wires[index][end] = bend;
+            output.bends.insert(bend);
+            output.wires.push([node, bend]);
+            moved.wires.push(Wire(point, destination));
+        }
+    }
+    moved.wires[index] = Wire(a.offset(delta), b.offset(delta));
+    let new_index = index - collapsed.iter().filter(|&&i| i < index).count();
+    collapsed.sort_unstable();
+    for i in collapsed.into_iter().rev() {
+        output.wires.remove(i);
+        moved.wires.remove(i);
+    }
+    moved.validate_geometry()?;
+    Ok((moved, new_index))
+}
+
 pub fn copy(circuit: &Circuit, selection: &HashSet<Item>) -> Circuit {
     let links = circuit.connections.as_ref().unwrap();
     let mut copy = Circuit {
@@ -382,25 +605,27 @@ pub fn copy(circuit: &Circuit, selection: &HashSet<Item>) -> Circuit {
     copy
 }
 
+fn bounds(points: impl Iterator<Item = Point>) -> Option<[i32; 4]> {
+    points.fold(None, |bounds, p| {
+        let [left, top, right, bottom] = bounds.unwrap_or([p.0, p.1, p.0, p.1]);
+        Some([left.min(p.0), top.min(p.1), right.max(p.0), bottom.max(p.1)])
+    })
+}
+
 pub fn paste(circuit: &mut Circuit, copy: &Circuit) -> Result<HashSet<Item>, String> {
-    let bounds = |c: &Circuit| {
-        c.components
-            .iter()
-            .map(|p| p.at)
-            .chain(
+    let circuit_bounds = |c: &Circuit| {
+        bounds(
+            c.components.iter().map(|p| p.at).chain(
                 c.connections
                     .as_ref()
                     .unwrap()
                     .endpoints(c)
                     .map(|(_, point)| point),
-            )
-            .fold(None, |bounds: Option<[i32; 4]>, p| {
-                let [left, top, right, bottom] = bounds.unwrap_or([p.0, p.1, p.0, p.1]);
-                Some([left.min(p.0), top.min(p.1), right.max(p.0), bottom.max(p.1)])
-            })
+            ),
+        )
     };
-    let [x, y, right, bottom] = bounds(copy).ok_or("Copy components or wires first.")?;
-    let shifts = if let Some([a, b, c, d]) = bounds(circuit) {
+    let [x, y, right, bottom] = circuit_bounds(copy).ok_or("Copy components or wires first.")?;
+    let shifts = if let Some([a, b, c, d]) = circuit_bounds(circuit) {
         [
             Point(c - x + 4, 0),
             Point(a - right - 4, 0),
@@ -479,6 +704,148 @@ mod tests {
     fn assert_round_trip(circuit: &Circuit) {
         let saved = persistence::encode(circuit).unwrap();
         assert_eq!(&persistence::decode(&saved).unwrap(), circuit);
+    }
+
+    #[test]
+    fn wire_only_rotation_keeps_external_junction_and_disconnected_crossing() {
+        let mut ground = Component::new(Kind::Ground, Point(-5, 0));
+        ground.rotation = 2;
+        let mut circuit = Circuit {
+            components: vec![ground],
+            wires: vec![
+                Wire(Point(0, 0), Point(4, 0)),
+                Wire(Point(0, 0), Point(-3, 0)),
+                Wire(Point(0, 0), Point(0, 3)),
+                Wire(Point(1, -2), Point(3, 2)),
+            ],
+            ..Circuit::default()
+        };
+        circuit.make_connections_explicit();
+        let links = circuit.connections.as_ref().unwrap();
+        let junction = links.wires[0][0];
+        assert_eq!(links.wires[1][0], junction);
+        assert_eq!(links.wires[2][0], junction);
+
+        let selection = HashSet::from([Item::Wire(0)]);
+        let moved = transformed(&circuit, &selection, Transform::Rotate).unwrap();
+        assert_eq!(moved.components, circuit.components);
+        assert_eq!(&moved.wires[1..4], &circuit.wires[1..]);
+        assert_eq!(moved.wires[0], Wire(Point(2, -2), Point(2, 2)));
+        assert_eq!(moved.wires[4], Wire(Point(0, 0), Point(2, -2)));
+        assert!(moved.wires[0].contains(Point(2, 0)));
+        assert!(moved.wires[3].contains(Point(2, 0)));
+        let moved_links = moved.connections.as_ref().unwrap();
+        assert_eq!(moved_links.terminals, links.terminals);
+        assert_eq!(moved_links.wires[1..4], links.wires[1..]);
+        assert_eq!(moved_links.wires[0][1], links.wires[0][1]);
+        assert_eq!(moved_links.wires[4], [junction, moved_links.wires[0][0]]);
+        assert!(moved_links.wires[3]
+            .iter()
+            .all(|node| { counts(&moved)[node].1 == 1 }));
+        assert_round_trip(&moved);
+    }
+
+    #[test]
+    fn sliding_a_straight_wire_keeps_both_terminal_connections() {
+        use cirtam_core::solver::solve;
+
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+        let mut circuit = Circuit {
+            components: vec![
+                Component::new(Kind::Resistor, Point(-4, 0)),
+                Component::new(Kind::Voltage, Point(4, 0)),
+                ground,
+            ],
+            wires: vec![
+                Wire(Point(-2, 0), Point(2, 0)),
+                Wire(Point(-6, 0), Point(-6, 4)),
+                Wire(Point(-6, 4), Point(6, 4)),
+                Wire(Point(6, 4), Point(6, 0)),
+            ],
+            ..Default::default()
+        };
+        circuit.make_connections_explicit();
+        let (moved, index) = slide_segment(&circuit, 0, -2).unwrap();
+        assert_eq!(moved.wires[index], Wire(Point(-2, -2), Point(2, -2)));
+        assert_eq!(moved.wires.len(), circuit.wires.len() + 2);
+        let baseline = solve(&circuit).unwrap();
+        let after = solve(&moved).unwrap();
+        assert_eq!(baseline.readings[0].voltage, after.readings[0].voltage);
+        assert_eq!(baseline.readings[0].current, after.readings[0].current);
+        let (restored, _) = slide_segment(&moved, index, 2).unwrap();
+        assert_eq!(restored, circuit);
+    }
+
+    #[test]
+    fn sliding_between_terminals_and_a_branch_keeps_the_divider_readings() {
+        use cirtam_core::solver::solve;
+
+        let mut circuit =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        circuit.wires.extend([
+            Wire(Point(11, 2), Point(9, 1)),
+            Wire(Point(9, 1), Point(9, -1)),
+        ]);
+        circuit.make_connections_explicit();
+        let index = circuit
+            .wires
+            .iter()
+            .position(|&w| w == Wire(Point(7, -2), Point(11, -2)))
+            .unwrap();
+        let crossing = circuit.wires.len() - 1;
+        let before = circuit.connections.as_ref().unwrap();
+        let [branch, pin] = before.wires[index];
+        let baseline = solve(&circuit).unwrap();
+        let (moved, index) = slide_segment(&circuit, index, 2).unwrap();
+        assert_eq!(moved.wires[index], Wire(Point(7, 0), Point(11, 0)));
+        assert_eq!(moved.wires[crossing], circuit.wires[crossing]);
+        let after = moved.connections.as_ref().unwrap();
+        assert_eq!(after.terminals, before.terminals);
+        assert_eq!(after.wires[crossing], before.wires[crossing]);
+        assert_eq!(
+            &after.wires[circuit.wires.len()..],
+            &[
+                [branch, after.wires[index][0]],
+                [pin, after.wires[index][1]],
+            ]
+        );
+        assert_eq!(counts(&moved)[&branch], counts(&circuit)[&branch]);
+        assert_eq!(counts(&moved)[&pin], counts(&circuit)[&pin]);
+        assert!(
+            moved.wires[index].contains(Point(9, 0)) && moved.wires[crossing].contains(Point(9, 0))
+        );
+        assert!(!after.endpoints(&moved).any(|(_, p)| p == Point(9, 0)));
+        assert_round_trip(&moved);
+        let reopened = persistence::decode(&persistence::encode(&moved).unwrap()).unwrap();
+        for (old, new) in baseline
+            .readings
+            .iter()
+            .zip(solve(&reopened).unwrap().readings)
+        {
+            assert_eq!((old.voltage, old.current), (new.voltage, new.current));
+        }
+    }
+
+    #[test]
+    fn sliding_a_vertical_segment_collapses_only_the_bend_it_reaches() {
+        let mut circuit = Circuit {
+            wires: vec![
+                Wire(Point(0, 0), Point(2, 0)),
+                Wire(Point(2, 0), Point(2, 4)),
+            ],
+            ..Default::default()
+        };
+        circuit.make_connections_explicit();
+        let [fixed, bend] = circuit.connections.as_ref().unwrap().wires[0];
+        assert!(simplify(&mut circuit, bend));
+        let (moved, index) = slide_segment(&circuit, 1, -2).unwrap();
+        assert_eq!(index, 0);
+        assert_eq!(moved.wires, [Wire(Point(0, 0), Point(0, 4))]);
+        let links = moved.connections.as_ref().unwrap();
+        assert!(links.bends.is_empty());
+        assert_eq!(links.wires[0][0], fixed);
+        assert_round_trip(&moved);
     }
 
     #[test]

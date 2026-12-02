@@ -1,5 +1,39 @@
 use cirtam_core::circuit::Kind;
-use eframe::egui::{self, Key, Modifiers};
+use eframe::egui::{self, pos2, vec2, Key, Modifiers, Pos2, Rect};
+
+const FIELD_WIDTH: f32 = 168.0;
+const FIELD_HEIGHT: f32 = 24.0;
+const POINTER_GAP: f32 = 14.0;
+const ROW_HEIGHT: f32 = 22.0;
+const HINT: &str = "Search…";
+
+pub fn field_rect(canvas: Rect, pointer: Pos2) -> Option<Rect> {
+    let right = canvas.right() - pointer.x - POINTER_GAP;
+    let left = pointer.x - canvas.left() - POINTER_GAP;
+    let width = right.max(left).min(FIELD_WIDTH);
+    if width < 36.0 || canvas.height() < FIELD_HEIGHT {
+        return None;
+    }
+    let x = if right >= width {
+        pointer.x + POINTER_GAP
+    } else {
+        pointer.x - POINTER_GAP - width
+    };
+    let y = (pointer.y - FIELD_HEIGHT * 0.5).clamp(canvas.top(), canvas.bottom() - FIELD_HEIGHT);
+    Some(Rect::from_min_size(pos2(x, y), vec2(width, FIELD_HEIGHT)))
+}
+
+fn input_id() -> egui::Id {
+    egui::Id::new("canvas-search-input")
+}
+
+pub fn other_input_has_focus(canvas: &egui::Response) -> bool {
+    canvas.ctx.memory(|memory| {
+        memory
+            .focused()
+            .is_some_and(|id| id != canvas.id && id != input_id())
+    })
+}
 
 #[derive(Clone, Copy)]
 pub enum Action {
@@ -58,16 +92,22 @@ pub struct Search {
 }
 
 impl Search {
-    pub fn new(query: String) -> Self {
+    pub fn new() -> Self {
         Self {
-            query,
+            query: String::new(),
             selected: 0,
             initial_focus: true,
         }
     }
 
-    pub fn show(&mut self, ctx: &egui::Context, design: bool) -> Outcome {
-        let input_id = egui::Id::new("canvas-search-input");
+    pub fn surrender_focus(&self, ctx: &egui::Context) {
+        ctx.memory_mut(|memory| memory.surrender_focus(input_id()));
+    }
+
+    pub fn show(&mut self, canvas: &egui::Response, field: Rect, design: bool) -> Outcome {
+        let ctx = &canvas.ctx;
+        let bounds = canvas.interact_rect;
+        let input_id = input_id();
         let (escape, enter, up, down) = ctx.input_mut(|input| {
             (
                 input.consume_key(Modifiers::NONE, Key::Escape),
@@ -76,63 +116,90 @@ impl Search {
                 input.consume_key(Modifiers::NONE, Key::ArrowDown),
             )
         });
-        let modal = egui::Modal::new(egui::Id::new("canvas-search")).show(ctx, |ui| {
-            ui.set_min_width(270.0);
-            let field = ui.add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .id(input_id)
-                    .hint_text("Search commands and components")
-                    .desired_width(f32::INFINITY),
-            );
-            if std::mem::take(&mut self.initial_focus) {
-                field.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ctx, input_id) {
-                    use egui::text::{CCursor, CCursorRange};
-                    state
-                        .cursor
-                        .set_char_range(Some(CCursorRange::one(CCursor::new(
-                            self.query.chars().count(),
-                        ))));
-                    state.store(ctx, input_id);
-                }
-            }
-            if field.changed() {
-                self.selected = 0;
-            }
-            let actions = suggestions(&self.query, design);
-            let count = actions.len();
-            if count == 0 {
-                ui.label("No matches");
-                return None;
-            }
-            if down {
-                self.selected = (self.selected + 1) % count;
-            }
-            if up {
-                self.selected = (self.selected + count - 1) % count;
-            }
-            let mut chosen = enter.then(|| actions[self.selected]);
-            for (index, action) in actions.into_iter().enumerate() {
-                if ui
-                    .selectable_label(index == self.selected, action.label())
-                    .clicked()
-                {
-                    chosen = Some(action);
-                }
-            }
-            chosen
-        });
-        let outcome = if escape || modal.backdrop_response.clicked() {
-            Outcome::Close(None)
-        } else if let Some(action) = modal.inner {
-            Outcome::Close(Some(action))
-        } else {
-            Outcome::Keep
-        };
-        if matches!(outcome, Outcome::Close(_)) {
-            ctx.memory_mut(|memory| memory.surrender_focus(input_id));
+        if escape {
+            return Outcome::Close(None);
         }
-        outcome
+
+        let mut ui = egui::Ui::new(
+            ctx.clone(),
+            egui::Id::new("canvas-search"),
+            egui::UiBuilder::new()
+                .layer_id(canvas.layer_id)
+                .max_rect(field),
+        );
+        ui.set_clip_rect(field);
+        if std::mem::take(&mut self.initial_focus) {
+            egui::text_edit::TextEditState::default().store(ctx, input_id);
+            ctx.memory_mut(|memory| memory.request_focus(input_id));
+            // egui installs the text field's arrow-key focus lock on its next pass.
+            ctx.request_discard("Set keyboard focus for canvas search");
+        }
+        let response = ui.add(
+            egui::TextEdit::singleline(&mut self.query)
+                .id(input_id)
+                .hint_text(HINT)
+                .margin(egui::Margin::symmetric(6, 3))
+                .vertical_align(egui::Align::Center)
+                .desired_width(f32::INFINITY)
+                .min_size(field.size()),
+        );
+        let actions = suggestions(&self.query, design);
+        let count = actions.len();
+        if response.changed() || self.selected >= count {
+            self.selected = 0;
+        }
+        if count != 0 {
+            self.selected = (self.selected + usize::from(down) + count - usize::from(up)) % count;
+        }
+        if enter {
+            if let Some(action) = actions.get(self.selected) {
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+                return Outcome::Close(Some(*action));
+            }
+        }
+
+        let wanted = count.max(1) as f32 * ROW_HEIGHT;
+        let below = bounds.bottom() - field.bottom();
+        let above = field.top() - bounds.top();
+        let show_below = below >= wanted || below >= above;
+        let available = if show_below { below } else { above };
+        let height = wanted.min(available);
+        let top = if show_below {
+            field.bottom()
+        } else {
+            field.top() - height
+        };
+        let results = Rect::from_min_size(pos2(field.left(), top), vec2(field.width(), height));
+        let painter = egui::Painter::new(ctx.clone(), canvas.layer_id, results);
+        let visuals = ui.visuals();
+        painter.rect_filled(results, 4, visuals.window_fill());
+        let rows = ((height / ROW_HEIGHT) as usize).max(1);
+        let first = self.selected.saturating_sub(rows - 1);
+        for index in first..count.max(1).min(first + rows) {
+            let row = Rect::from_min_size(
+                results.min + vec2(0.0, (index - first) as f32 * ROW_HEIGHT),
+                vec2(results.width(), ROW_HEIGHT.min(height)),
+            );
+            let color = if count == 0 {
+                visuals.weak_text_color()
+            } else if index == self.selected {
+                painter.rect_filled(row, 4, visuals.selection.bg_fill);
+                visuals.selection.stroke.color
+            } else {
+                visuals.text_color()
+            };
+            painter.text(
+                row.left_center() + vec2(6.0, 0.0),
+                egui::Align2::LEFT_CENTER,
+                actions
+                    .get(index)
+                    .map_or("No matches", |action| action.label()),
+                egui::TextStyle::Body.resolve(ui.style()),
+                color,
+            );
+        }
+        ctx.set_cursor_icon(egui::CursorIcon::None);
+        Outcome::Keep
     }
 }
 

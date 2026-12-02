@@ -1,6 +1,7 @@
-use crate::circuit::{Circuit, Kind, Point};
+use crate::circuit::{Circuit, Kind, Point, StepSettings};
 use crate::diagnostics::{Diagnostic, Location, Severity};
-use std::collections::HashMap;
+use crate::transient::{TransientConfig, TransientState};
+use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Reading {
@@ -13,6 +14,33 @@ pub struct Reading {
 pub struct Solution {
     pub readings: Vec<Reading>,
     pub diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Debug, Default)]
+pub struct ElectricalNet {
+    /// Zero-based (component, terminal) indices.
+    pub terminals: Vec<(usize, usize)>,
+    pub wires: Vec<usize>,
+}
+
+/// List the nets used by DC analysis, including isolated terminals and wire-only nets.
+pub fn electrical_nets(circuit: &Circuit) -> Result<Vec<ElectricalNet>, String> {
+    circuit.validate_geometry()?;
+    let (mut sets, terminals, wires, reference) = electrical_nodes(circuit);
+    join_ground(circuit, &mut sets, &terminals, reference);
+    let mut nets = BTreeMap::<_, ElectricalNet>::new();
+    for (component, ids) in terminals.iter().enumerate() {
+        for (terminal, &id) in ids.iter().enumerate() {
+            nets.entry(sets.root(id))
+                .or_default()
+                .terminals
+                .push((component, terminal));
+        }
+    }
+    for (wire, [start, _]) in wires.into_iter().enumerate() {
+        nets.entry(sets.root(start)).or_default().wires.push(wire);
+    }
+    Ok(nets.into_values().collect())
 }
 
 struct Sets(Vec<usize>);
@@ -65,6 +93,13 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
     if let Some(diagnostic) = unsupported_component(circuit) {
         return Err(vec![diagnostic]);
     }
+    solve_linear(circuit, None)
+}
+
+pub(crate) fn solve_linear(
+    circuit: &Circuit,
+    transient: Option<(&TransientState, TransientConfig, f64)>,
+) -> Result<Solution, Vec<Diagnostic>> {
     circuit
         .validate_geometry()
         .map_err(|error| vec![Diagnostic::serious(None, error)])?;
@@ -102,13 +137,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         }
     }
 
-    let mut has_ground = false;
-    for (component, ids) in circuit.components.iter().zip(&terminal_ids) {
-        if component.kind == Kind::Ground {
-            has_ground = true;
-            nets.join(reference, ids[0]);
-        }
-    }
+    let has_ground = join_ground(circuit, &mut nets, &terminal_ids, reference);
     if !has_ground {
         diagnostics.push(Diagnostic::serious(
             None,
@@ -136,6 +165,11 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         }
     }
 
+    let path_description = if transient.is_some() {
+        "path to ground through wires, resistors, capacitors, voltage sources, or ammeters"
+    } else {
+        "DC path to ground through wires, resistors, voltage sources, or ammeters"
+    };
     let mut paths = Sets::new(nodes.len());
     let mut ideal_branches = Sets::new(nodes.len());
     let mut branch_count = 0;
@@ -147,7 +181,8 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
                 "Both resistor terminals are on the same net. The resistor is bypassed.",
             )),
             Kind::Resistor => paths.join(a, b),
-            Kind::Voltage | Kind::Ammeter => {
+            Kind::Capacitor if transient.is_some() => paths.join(a, b),
+            Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
                 if a == b {
                     diagnostics.push(Diagnostic::serious(
                         Some(location),
@@ -175,8 +210,13 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         for (index, (component, nodes)) in circuit.components.iter().zip(&terminals).enumerate() {
             for (terminal, _) in component.terminals().enumerate() {
                 if paths.root(nodes[terminal]) != reference_path {
-                    diagnostics.push(Diagnostic::serious(Some(Location::Component(index)),
-                        format!("Terminal {} is floating. It needs a DC path to ground through wires, resistors, voltage sources, or ammeters.", terminal + 1)));
+                    diagnostics.push(Diagnostic::serious(
+                        Some(Location::Component(index)),
+                        format!(
+                            "Terminal {} is floating. It needs a {path_description}.",
+                            terminal + 1
+                        ),
+                    ));
                 }
             }
         }
@@ -188,7 +228,11 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
                 if paths.root(node) != reference_path {
                     diagnostics.push(Diagnostic::serious(
                         Some(Location::Wire(index)),
-                        "This wire is on a floating net with no DC path to ground.",
+                        if transient.is_some() {
+                            "This wire is on a floating net with no path to ground."
+                        } else {
+                            "This wire is on a floating net with no DC path to ground."
+                        },
                     ));
                 }
             }
@@ -205,16 +249,39 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
     let size = node_count + branch_count;
     let mut matrix = vec![vec![0.0; size + 1]; size];
     let mut branch = node_count;
-    for (c, &[a, b]) in circuit.components.iter().zip(&terminals) {
+    let mut capacitor_terms = Vec::new();
+    for (index, (c, &[a, b])) in circuit.components.iter().zip(&terminals).enumerate() {
         let a = a.checked_sub(1);
         let b = b.checked_sub(1);
         match c.kind {
-            Kind::Resistor if a != b => {
-                let conductance = 1.0 / c.effective_resistance();
+            Kind::Resistor | Kind::Capacitor => {
+                let (conductance, history_current) = if c.kind == Kind::Capacitor {
+                    let (state, config, _) =
+                        transient.expect("capacitors require transient analysis");
+                    let terms = match state.backward_euler_capacitor(circuit, config, index) {
+                        Ok(terms) => terms,
+                        Err(error) => {
+                            diagnostics.push(error);
+                            return Err(diagnostics);
+                        }
+                    };
+                    capacitor_terms.push(terms);
+                    (terms.conductance_siemens, terms.history_current_amps)
+                } else {
+                    (1.0 / c.effective_resistance(), 0.0)
+                };
+                if a == b {
+                    continue;
+                }
                 for (i, sign_i) in [(a, 1.0), (b, -1.0)] {
-                    for (j, sign_j) in [(a, 1.0), (b, -1.0)] {
-                        if let (Some(i), Some(j)) = (i, j) {
-                            matrix[i][j] += sign_i * sign_j * conductance;
+                    if let Some(i) = i {
+                        if history_current != 0.0 {
+                            matrix[i][size] -= sign_i * history_current;
+                        }
+                        for (j, sign_j) in [(a, 1.0), (b, -1.0)] {
+                            if let Some(j) = j {
+                                matrix[i][j] += sign_i * sign_j * conductance;
+                            }
                         }
                     }
                 }
@@ -226,17 +293,23 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
                     }
                 }
             }
-            Kind::Voltage | Kind::Ammeter => {
+            Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
                 for (node, sign) in [(a, 1.0), (b, -1.0)] {
                     if let Some(i) = node {
                         matrix[i][branch] += sign;
                         matrix[branch][i] += sign;
                     }
                 }
-                matrix[branch][size] = if c.kind == Kind::Voltage {
-                    c.value
-                } else {
-                    0.0
+                matrix[branch][size] = match c.kind {
+                    Kind::StepVoltage => step_voltage_at(
+                        c.value,
+                        c.step.expect("step settings were validated"),
+                        transient
+                            .expect("step sources require transient analysis")
+                            .2,
+                    ),
+                    Kind::Voltage => c.value,
+                    _ => 0.0,
                 };
                 branch += 1;
             }
@@ -253,6 +326,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
     };
     let voltage_at = |node: usize| node.checked_sub(1).map_or(0.0, |i| solved[i]);
     let mut branch = node_count;
+    let mut capacitor_terms = capacitor_terms.into_iter();
     let mut readings = Vec::with_capacity(terminals.len());
     for (index, (c, [a, b])) in circuit.components.iter().zip(terminals).enumerate() {
         let voltage = voltage_at(a) - voltage_at(b);
@@ -261,9 +335,11 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
             Kind::Current => Some(c.value),
             Kind::Voltmeter => Some(0.0),
             Kind::Ground => None,
-            Kind::Capacitor => unreachable!("Capacitors are rejected before solving"),
-            Kind::StepVoltage => unreachable!("Step voltage sources are rejected before solving"),
-            Kind::Voltage | Kind::Ammeter => {
+            Kind::Capacitor => {
+                let terms = capacitor_terms.next().expect("one companion per capacitor");
+                Some(terms.conductance_siemens * voltage + terms.history_current_amps)
+            }
+            Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
                 branch += 1;
                 Some(solved[branch - 1])
             }
@@ -282,9 +358,14 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         }
         if let (Some(power), Some(rating)) = (resistor_power, c.ratings.power_watts) {
             if power > rating {
+                let analysis = if transient.is_some() {
+                    "Transient"
+                } else {
+                    "DC"
+                };
                 diagnostics.push(Diagnostic::serious(
                     Some(Location::Component(index)),
-                    format!("DC dissipation of {power:.6} W exceeds the {rating} W power rating."),
+                    format!("{analysis} dissipation of {power:.6} W exceeds the {rating} W power rating."),
                 ));
             }
         }
@@ -298,6 +379,30 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         readings,
         diagnostics,
     })
+}
+
+fn step_voltage_at(initial: f64, settings: StepSettings, time: f64) -> f64 {
+    if time < 0.0 {
+        return initial;
+    }
+    let StepSettings {
+        final_volts,
+        transition_seconds,
+    } = settings;
+    if time >= transition_seconds {
+        return final_volts;
+    }
+    // Weight each endpoint so opposite extreme levels need no voltage difference.
+    let remaining = (transition_seconds - time) / transition_seconds;
+    let fraction = time / transition_seconds;
+    if initial.is_sign_negative() != final_volts.is_sign_negative() {
+        return remaining * initial + fraction * final_volts;
+    }
+    if fraction <= 0.5 {
+        fraction.mul_add(final_volts - initial, initial)
+    } else {
+        remaining.mul_add(initial - final_volts, final_volts)
+    }
 }
 
 fn eliminate(mut matrix: Vec<Vec<f64>>) -> Result<Vec<f64>, String> {
@@ -339,6 +444,22 @@ fn eliminate(mut matrix: Vec<Vec<f64>>) -> Result<Vec<f64>, String> {
         }
     }
     Ok(results)
+}
+
+fn join_ground(
+    circuit: &Circuit,
+    nets: &mut Sets,
+    terminals: &[Vec<usize>],
+    reference: usize,
+) -> bool {
+    let mut has_ground = false;
+    for (component, ids) in circuit.components.iter().zip(terminals) {
+        if component.kind == Kind::Ground {
+            has_ground = true;
+            nets.join(reference, ids[0]);
+        }
+    }
+    has_ground
 }
 
 fn electrical_nodes(circuit: &Circuit) -> (Sets, Vec<Vec<usize>>, Vec<[usize; 2]>, usize) {

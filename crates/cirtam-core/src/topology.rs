@@ -136,6 +136,7 @@ impl Circuit {
         }
 
         let mut wires = Vec::new();
+        let mut emitted = HashSet::new();
         let mut connections = Connections {
             terminals,
             ..Default::default()
@@ -153,19 +154,114 @@ impl Circuit {
             });
             for segment in points.windows(2) {
                 let [a, b] = [segment[0], segment[1]];
-                wires.push(Wire(a, b));
-                connections.wires.push([positions[&a], positions[&b]]);
+                let (from, to) = (positions[&a], positions[&b]);
+                if emitted.insert((from.min(to), from.max(to))) {
+                    wires.push(Wire(a, b));
+                    connections.wires.push([from, to]);
+                }
             }
         }
-        self.wires = wires;
+        self.wires = merge_collinear_segments(&wires, &mut connections);
         self.connections = Some(connections);
     }
+}
+
+fn merge_collinear_segments(wires: &[Wire], connections: &mut Connections) -> Vec<Wire> {
+    let segments = std::mem::take(&mut connections.wires);
+    let terminals: HashSet<_> = connections.terminals.iter().flatten().copied().collect();
+    let mut incident = HashMap::<Node, Vec<usize>>::new();
+    for (index, nodes) in segments.iter().enumerate() {
+        for &node in nodes {
+            incident.entry(node).or_default().push(index);
+        }
+    }
+
+    let mut merged = Vec::new();
+    let mut used = vec![false; segments.len()];
+    for (index, (&[from, to], &Wire(a, b))) in segments.iter().zip(wires).enumerate() {
+        if used[index] {
+            continue;
+        }
+        used[index] = true;
+        let mut ends = [(from, a), (to, b)];
+        for end in 0..2 {
+            let mut previous = index;
+            loop {
+                let (node, point) = ends[end];
+                let &[first, second] = incident[&node].as_slice() else {
+                    break;
+                };
+                if terminals.contains(&node) {
+                    break;
+                }
+                let next = if first == previous { second } else { first };
+                let [from, to] = segments[next];
+                let Wire(a, b) = wires[next];
+                let opposite = if from == node { (to, b) } else { (from, a) };
+                // The join must lie between the new endpoints to preserve the wire's span.
+                if !Wire(ends[1 - end].1, opposite.1).contains(point) {
+                    break;
+                }
+                used[next] = true;
+                ends[end] = opposite;
+                previous = next;
+            }
+        }
+        let [(from, a), (to, b)] = ends;
+        merged.push(Wire(a, b));
+        connections.wires.push([from, to]);
+    }
+    merged
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::persistence;
+
+    #[test]
+    fn legacy_merging_preserves_branches_bends_and_unconnected_crossings() {
+        let crossing = Wire(Point(5, -2), Point(5, 2));
+        let branch = Wire(Point(7, 0), Point(7, 3));
+        let bend = Wire(Point(10, 0), Point(10, 2));
+        let mut circuit = Circuit {
+            wires: vec![
+                Wire(Point(0, 0), Point(4, 0)),
+                Wire(Point(3, 0), Point(10, 0)),
+                crossing,
+                branch,
+                bend,
+            ],
+            ..Circuit::default()
+        };
+        circuit.make_connections_explicit();
+        circuit.validate_geometry().unwrap();
+        assert_eq!(
+            circuit.wires,
+            [
+                Wire(Point(0, 0), Point(7, 0)),
+                Wire(Point(7, 0), Point(10, 0)),
+                crossing,
+                branch,
+                bend,
+            ]
+        );
+        let links = circuit.connections.unwrap();
+        assert_eq!(links.wires[0][1], links.wires[1][0]);
+        assert_eq!(links.wires[0][1], links.wires[3][0]);
+        assert_eq!(links.wires[1][1], links.wires[4][0]);
+        for node in links.wires[2] {
+            assert_eq!(
+                links
+                    .wires
+                    .iter()
+                    .flatten()
+                    .filter(|&&id| id == node)
+                    .count(),
+                1
+            );
+        }
+    }
 
     #[test]
     fn allocator_crosses_the_ceiling_without_reissuing_occupied_or_reserved_ids() {

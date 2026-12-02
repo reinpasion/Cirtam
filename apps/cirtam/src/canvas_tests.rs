@@ -51,8 +51,16 @@ fn click(ctx: &Context, editor: &mut Editor, pos: Pos2) {
 }
 
 fn desktop_frame(ctx: &Context, editor: &mut Editor, events: Vec<Event>) -> Pos2 {
+    desktop_frame_output(ctx, editor, events).0
+}
+
+fn desktop_frame_output(
+    ctx: &Context,
+    editor: &mut Editor,
+    events: Vec<Event>,
+) -> (Pos2, eframe::egui::FullOutput) {
     let mut center = Pos2::ZERO;
-    let _ = ctx.run(
+    let output = ctx.run(
         RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
             events,
@@ -67,7 +75,7 @@ fn desktop_frame(ctx: &Context, editor: &mut Editor, events: Vec<Event>) -> Pos2
                 .center();
         },
     );
-    center
+    (center, output)
 }
 
 fn desktop_click(ctx: &Context, editor: &mut Editor, pos: Pos2) {
@@ -186,6 +194,155 @@ fn wire_tool_snaps_to_component_terminals() {
             Wire(Point(4, 3), Point(5, 2))
         ]
     );
+}
+
+#[test]
+fn route_highlights_the_same_crossing_segment_the_click_attaches_to() {
+    use eframe::egui::{epaint::Shape, Stroke};
+
+    for offset in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
+        let ctx = Context::default();
+        let mut editor = Editor::default();
+        editor.circuit.components = vec![Component::new(Kind::Resistor, Point(0, 5))];
+        editor.circuit.wires = vec![
+            Wire(Point(-4, 0), Point(4, 0)),
+            Wire(Point(0, -4), Point(0, 4)),
+        ];
+        editor.circuit.connections = None;
+        editor.circuit.make_connections_explicit();
+        editor.tool = Tool::Wire(None);
+        let center = frame(&ctx, &mut editor, vec![]);
+        let pin = center + vec2(-44.0, 110.0);
+        click(&ctx, &mut editor, pin);
+        let expected = usize::from(offset.y != 0.0);
+        let highlighted = |editor: &mut Editor, pos| {
+            ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                    events: vec![Event::PointerMoved(pos)],
+                    ..Default::default()
+                },
+                |ctx| {
+                    CentralPanel::default().show(ctx, |ui| {
+                        crate::canvas::show(editor, ui);
+                    });
+                },
+            )
+            .shapes
+            .into_iter()
+            .filter_map(|shape| match shape.shape {
+                Shape::LineSegment {
+                    points,
+                    stroke: Stroke { width: 3.5, .. },
+                } => Some(points),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(highlighted(&mut editor, center).is_empty());
+        click(&ctx, &mut editor, center);
+        assert_eq!(editor.circuit.wires.len(), 2);
+        assert!(editor.route_corners.is_empty());
+        let Wire(a, b) = editor.circuit.wires[expected];
+        let screen = |Point(x, y)| center + vec2(x as f32, y as f32) * 22.0;
+        assert_eq!(
+            highlighted(&mut editor, center + offset),
+            [[screen(a), screen(b)]]
+        );
+        let unrelated = editor.circuit.wires[1 - expected];
+        let separate = editor.circuit.connections.as_ref().unwrap().wires[1 - expected];
+        click(&ctx, &mut editor, center + offset);
+        let links = editor.circuit.connections.as_ref().unwrap();
+        assert_eq!(editor.circuit.wires[expected], Wire(a, Point(0, 0)));
+        assert_eq!(links.wires[expected][1], links.wires[3][1]);
+        assert_eq!(editor.circuit.wires[1 - expected], unrelated);
+        assert_eq!(links.wires[1 - expected], separate);
+    }
+}
+
+#[test]
+fn sliding_uses_the_pressed_segment_and_escape_undo_and_redo_restore_geometry() {
+    use eframe::egui::Key;
+
+    let ctx = Context::default();
+    let mut editor = resistor_pair();
+    let start = crate::wiring::Target::Node(1, Point(-3, 0));
+    let end = crate::wiring::Target::Node(2, Point(3, 0));
+    crate::wiring::connect(
+        &mut editor.circuit,
+        start,
+        &[Point(-3, -2), Point(3, -2)],
+        end,
+    )
+    .unwrap();
+    let before = editor.circuit.clone();
+    let center = desktop_frame(&ctx, &mut editor, vec![]);
+    let from = center + vec2(0.0, -44.0);
+    let to = center + vec2(20.0, -67.0);
+    desktop_click(&ctx, &mut editor, from);
+    assert!(editor.selection.len() == 1 && editor.selection.contains(&Item::Wire(0)));
+    for cancel in [true, false] {
+        desktop_frame(
+            &ctx,
+            &mut editor,
+            vec![Event::PointerMoved(from), button(from, true)],
+        );
+        let (_, preview) = desktop_frame_output(&ctx, &mut editor, vec![Event::PointerMoved(to)]);
+        assert!(preview.shapes.iter().any(|shape| matches!(
+            shape.shape,
+            eframe::egui::epaint::Shape::LineSegment { points, .. }
+                if points == [center + vec2(-66.0, -66.0), center + vec2(66.0, -66.0)]
+        )));
+        assert!(matches!(
+            editor.view.drag,
+            Some(crate::canvas::Drag::Segment {
+                index: 1,
+                steps: -1,
+                ..
+            })
+        ));
+        assert_eq!(editor.circuit, before);
+        if cancel {
+            desktop_frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
+            assert!(editor.view.drag.is_none());
+        }
+        desktop_frame(&ctx, &mut editor, vec![button(to, false)]);
+        if cancel {
+            assert_eq!(editor.circuit, before);
+        }
+    }
+    let after = editor.circuit.clone();
+    assert_eq!(
+        after.wires,
+        [
+            Wire(Point(-3, 0), Point(-3, -3)),
+            Wire(Point(-3, -3), Point(3, -3)),
+            Wire(Point(3, -3), Point(3, 0)),
+        ]
+    );
+    desktop_frame(&ctx, &mut editor, vec![key(Key::Z, Modifiers::COMMAND)]);
+    assert_eq!(editor.circuit, before);
+    desktop_frame(&ctx, &mut editor, vec![key(Key::Y, Modifiers::COMMAND)]);
+    assert_eq!(editor.circuit, after);
+}
+
+#[test]
+fn a_one_grid_wire_between_pins_is_draggable() {
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    editor.circuit.components = vec![
+        Component::new(Kind::Resistor, Point(-2, 0)),
+        Component::new(Kind::Resistor, Point(3, 0)),
+    ];
+    editor.circuit.wires = vec![Wire(Point(0, 0), Point(1, 0))];
+    editor.circuit.connections = None;
+    editor.circuit.make_connections_explicit();
+    let center = frame(&ctx, &mut editor, vec![]);
+    let from = center + vec2(11.0, 0.0);
+    drag(&ctx, &mut editor, from, from + vec2(0.0, -22.0));
+    assert_eq!(editor.circuit.components[0].at, Point(-2, 0));
+    assert_eq!(editor.circuit.components[1].at, Point(3, 0));
+    assert_eq!(editor.circuit.wires[0], Wire(Point(0, -1), Point(1, -1)));
 }
 
 #[test]

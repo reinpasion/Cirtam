@@ -89,3 +89,49 @@ fn save_theme(dark: bool) -> std::io::Result<()> {
     }
     std::fs::write(path, if dark { "dark" } else { "light" })
 }
+
+fn dynamic_search_path() -> Option<std::path::PathBuf> {
+    theme_path().map(|path| path.with_file_name("dynamic-search"))
+}
+
+fn load_dynamic_search() -> bool {
+    dynamic_search_path().is_none_or(|path| read_dynamic_search(&path))
+}
+
+fn save_dynamic_search(enabled: bool) -> std::io::Result<()> {
+    let Some(path) = dynamic_search_path() else {
+        return Ok(());
+    };
+    write_dynamic_search(&path, enabled)
+}
+
+fn read_dynamic_search(path: &std::path::Path) -> bool {
+    std::fs::read_to_string(path)
+        .ok()
+        .is_none_or(|value| value.trim() != "off")
+}
+
+fn write_dynamic_search(path: &std::path::Path, enabled: bool) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, if enabled { "on" } else { "off" })
+}
+
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+
+    #[test]
+    fn dynamic_search_defaults_on_and_persists_both_settings() {
+        let path =
+            std::env::temp_dir().join(format!("cirtam-dynamic-search-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        assert!(read_dynamic_search(&path));
+        write_dynamic_search(&path, false).unwrap();
+        assert!(!read_dynamic_search(&path));
+        write_dynamic_search(&path, true).unwrap();
+        assert!(read_dynamic_search(&path));
+        let _ = std::fs::remove_file(path);
+    }
+}

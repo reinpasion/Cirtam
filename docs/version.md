@@ -2,6 +2,30 @@
 
 Completed updates are listed newest first.
 
+## 0.0.12 — RC timestep accuracy and numerical-failure checks
+
+- Added a reference-circuit accuracy check at the same 10 ms simulated time for 10 ms, 1 ms, and 0.1 ms timesteps. The coarse 10 ms step reads 5 V across the capacitor and +5 mA into terminal 1; smaller timesteps reduce the capacitor voltage error toward the continuous 6.321 V result. All source, capacitor, resistor, and ground readings are checked at the shared instant.
+- Extended the transient step failure checks. Out-of-range capacitor companion terms report a serious diagnostic on the capacitor, and a subsequent equation failure reports singular or numerically out-of-range equations. Both leave the simulated time and every capacitor history unchanged, and equation failures return no readings.
+- The core API is unchanged. Desktop Timed and Live runs continue to sample DC operating points, and the `.crtm` format stays the same.
+
+## 0.0.11 — Repeated Backward Euler transient steps
+
+- Added regression coverage that advances one run state through repeated fixed Backward Euler steps. Each step reuses the capacitor voltages committed by the previous step and advances simulated time by one timestep.
+- Verified the 1 kΩ, 10 µF reference circuit for charging and discharging against the discrete recurrence `q = 1 / (1 + dt / RC)`. Ten 1 ms steps reach 10 ms, and a 0.1 ms step is closer to the continuous references of approximately 6.321 V charging and 3.679 V discharging.
+- The core API is unchanged. Desktop Timed and Live runs continue to sample DC operating points, and the `.crtm` format stays the same.
+
+## 0.0.10 — First Backward Euler transient step
+
+- Added a core entry point that solves one fixed step, evaluates step voltage sources at the end of the timestep, and commits the new time and capacitor voltages only after a successful solve with finite readings.
+- Verified that the first 1 ms sample of the 1 kΩ, 10 µF reference circuit reads approximately 0.909091 V and +9.090909 mA at the capacitor, and that a 2 ms source ramp supplies 5 V at the first sample.
+- Desktop Timed and Live runs continue to sample DC operating points, and the `.crtm` format stays the same. Repeated-step validation is scheduled for 0.0.11.
+
+## 0.0.9 — Backward Euler capacitor companion
+
+- Added run-local capacitor voltage history, initialized to 0 V at simulated time zero and keyed by component index.
+- Added fixed-step Backward Euler conductance and signed history current. Evaluation leaves the previous voltage intact and reports non-finite terms with a capacitor diagnostic.
+- The desktop Run controls continue to sample DC operating points, and `.crtm` files keep their existing format. Solving a full transient step is planned for 0.0.10.
+
 ## 0.0.8 — Transient-analysis foundation
 
 - Added a core transient-analysis model with a validated fixed timestep and per-run state that starts at simulated time `t = 0`.
