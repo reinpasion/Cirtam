@@ -1,2 +1,4 @@
 /target/
-/doc/
+/docs/*
+!/docs/architecture.md
+!/docs/version.md

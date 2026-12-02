@@ -42,12 +42,13 @@ Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space
 | `crates/cirtam-core/` | Circuit model, topology, validation, solver, diagnostics, and `.crtm` persistence |
 | `examples/` | Example circuit files |
 | `spec/` | Specifications, including the `.crtm` save format |
-| [`AGENTS.md`](AGENTS.md) | Project scope, Rust standards, and agent workflow |
-| [`architecture.md`](architecture.md) | Workspace architecture and module responsibilities |
+| `docs/` | Project documentation |
+| [`docs/architecture.md`](docs/architecture.md) | Workspace architecture and module responsibilities |
+| [`docs/version.md`](docs/version.md) | Version history |
 | `Cargo.toml` | Rust workspace configuration |
 
 ## Version
 
-*0.0.8 — Transient-analysis foundation* adds core transient configuration and per-run state. A run starts at simulated time zero with a validated fixed timestep, kept separate from the saved circuit and `.crtm` files. Capacitor state, Backward Euler integration, and desktop transient runs remain in later [roadmap](roadmap.md) steps.
+*0.0.8 — Transient-analysis foundation* adds core transient configuration and per-run state. A run starts at simulated time zero with a validated fixed timestep, kept separate from the saved circuit and `.crtm` files. Capacitor state, Backward Euler integration, and desktop transient runs are planned for future releases.
 
-See the [version history](version.md) for previous updates.
+See the [version history](docs/version.md) for previous updates.
