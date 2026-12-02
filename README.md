@@ -9,6 +9,7 @@ Cirtam is a circuit simulator built to expand gradually from fundamental circuit
 - Solving is limited to 512 components and 2,048 wire segments.
 - Capacitors can be placed, wired, edited, saved, and reopened in `.crtm` files. Simulation is planned for a later release.
 - Step voltage sources can be placed, wired, edited, saved, and reopened, with initial voltage, final voltage, and transition time. Running one reports that transient analysis is not yet available.
+- The core has a transient-analysis foundation with a validated fixed timestep and run state starting at simulated time zero. The desktop app still samples DC operating points only.
 - Timed and Live runs sample DC operating points. The readings stay steady until an accepted Live source edit changes the operating point.
 
 ## Set-up
@@ -47,6 +48,6 @@ Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space
 
 ## Version
 
-*0.0.7 — Step-voltage source editing and persistence* adds a step voltage source to the component palette. Set its [initial voltage, final voltage, and transition time](spec/step-voltage-source.md) with SI prefixes, then save and reopen it with its geometry and wiring. Running one reports that transient analysis is not yet available; DC sources keep their existing behavior. Transient solving remains later in the [roadmap](roadmap.md).
+*0.0.8 — Transient-analysis foundation* adds core transient configuration and per-run state. A run starts at simulated time zero with a validated fixed timestep, kept separate from the saved circuit and `.crtm` files. Capacitor state, Backward Euler integration, and desktop transient runs remain in later [roadmap](roadmap.md) steps.
 
 See the [version history](version.md) for previous updates.

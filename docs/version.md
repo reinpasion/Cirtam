@@ -2,6 +2,12 @@
 
 Completed updates are listed newest first.
 
+## 0.0.8 — Transient-analysis foundation
+
+- Added a core transient-analysis model with a validated fixed timestep and per-run state that starts at simulated time `t = 0`.
+- Kept transient state separate from the saved `Circuit` and `.crtm` files. The desktop Run behavior is unchanged and still samples DC operating points.
+- Capacitor state, Backward Euler equations, and the first solved transient step remain in later roadmap milestones.
+
 ## 0.0.7 — Step-voltage source editing and persistence
 
 - Added a step voltage source to the component palette. Place, rotate, move, wire, and edit its initial voltage, final voltage, and transition time with the existing SI prefixes and finite-value validation.

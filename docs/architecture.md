@@ -27,6 +27,8 @@ The app validates run settings and starts a worker in `apps/cirtam/src/simulatio
 
 The worker keeps solver cadence independent from plot retention and UI refresh. It may reuse a solution when the circuit has not changed. Samples and run-local edits belong to the run and do not mutate the saved editor document. The UI consumes snapshots and presents results through `simulation_ui.rs` and `app.rs`.
 
+The core transient model in `crates/cirtam-core/src/transient.rs` holds a validated fixed timestep and per-run state that starts at simulated time zero. It is separate from the saved circuit and from app scheduling. The desktop Run controls still sample DC operating points; capacitor state and integration follow in later roadmap steps.
+
 ## Module ownership
 
 | Area | Owner | Responsibility |
@@ -39,6 +41,7 @@ The worker keeps solver cadence independent from plot retention and UI refresh. 
 | Circuit model | `crates/cirtam-core/src/circuit.rs` | Serializable circuit elements, values, geometry, and identities |
 | Topology | `crates/cirtam-core/src/topology.rs` | Electrical connection interpretation and topology invariants |
 | DC solver | `crates/cirtam-core/src/solver.rs` | DC operating-point equations, solution values, and solver diagnostics |
+| Transient model | `crates/cirtam-core/src/transient.rs` | Fixed timestep configuration and per-run state, independent of integration method |
 | Diagnostics | `crates/cirtam-core/src/diagnostics.rs` | Diagnostic data shared between core and UI |
 | Persistence | `crates/cirtam-core/src/persistence.rs` | Encoding and decoding circuit documents |
 
@@ -55,6 +58,7 @@ The worker keeps solver cadence independent from plot retention and UI refresh. 
 ## Constraints and decisions
 
 - Circuit-file data is distinct from transient run state and generated samples. Persist simulation output only when a concrete user need requires a documented format and compatibility policy.
+- Transient state belongs to a run and is never part of a circuit document. A run starts at simulated time zero with a validated timestep; the integration method is not stored in that state.
 - Run-local source edits apply only within that run. Editing during Live must not silently modify the saved circuit.
 - Numerical timestep, wall-clock pacing, and UI refresh rate are independent controls.
 - Validate solver behavior against reference circuits and known results. A successful build alone does not establish electrical correctness.
