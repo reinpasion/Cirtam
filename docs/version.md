@@ -2,6 +2,12 @@
 
 Completed updates are listed newest first.
 
+## 0.0.14 — Timed transient save-window verification
+
+- Verified that a fresh Timed run starts at zero with 0 V across the capacitor. The 1 kΩ, 10 µF reference circuit first publishes a reading at 1 ms and reaches 2.129083 V at 2.5 ms.
+- Setting **Save results from** to 1.5 ms retains readings at 2 and 2.5 ms. Setting it to the 2.5 ms end time retains only the final reading. Both runs produce the same final voltages, currents, and resistor power as the run that retains every sample.
+- A numerical failure at 1 ms still reports its attempted time and diagnostic when the save window opens at 2 ms. The zero-duration case completes without a sample.
+
 ## 0.0.13 — Timed transient runs
 
 - Connected Timed runs to the core Backward Euler solver when the circuit contains a capacitor or step voltage source. Each run creates one transient state at `t = 0` in the worker, publishes its first reading after the first integration step, and reuses the committed capacitor voltages for every later step. DC-only Timed runs keep the existing DC path.

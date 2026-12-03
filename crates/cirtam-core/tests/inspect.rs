@@ -60,7 +60,7 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
         }
     }));
     assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(initialize["result"]["serverInfo"]["version"], "0.0.13");
+    assert_eq!(initialize["result"]["serverInfo"]["version"], "0.0.14");
     assert_eq!(initialize["result"]["capabilities"]["tools"], json!({}));
     exchange(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 

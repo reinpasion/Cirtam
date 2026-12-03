@@ -48,6 +48,6 @@ cargo run --locked -p cirtam-core --bin cirtam-inspect -- examples/divider.crtm
 
 ## Version
 
-*0.0.13 — Timed transient runs* connects the existing Timed controls to the Backward Euler solver for circuits containing a capacitor or step voltage source. A 1 kΩ, 10 µF RC reference circuit with a 1 ms timestep and 2.5 ms end time samples at 1, 2, and 2.5 ms using 1, 1, and 0.5 ms steps; the final capacitor voltage is 2.129083 V. With **Save results from** at 1.5 ms, retained history starts at the 2 ms sample while the final reading matches the run that retained every sample. Zero end time completes without a sample, failed steps publish diagnostics and their attempted time, DC-only Timed runs keep the DC path, Live runs remain DC-only, DC-only diagnostics (including `cirtam-inspect`) point to Timed mode, and the DC plot stays hidden during transient runs until transient plotting arrives in 0.0.15–0.0.16.
+**0.0.14**
 
 See the [version history](docs/version.md) for previous updates.

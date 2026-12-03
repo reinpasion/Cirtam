@@ -945,36 +945,32 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let later = Settings {
-            timestep: 1e-3,
-            end: 2.5e-3,
-            save_from: 1.5e-3,
-            ..Settings::default()
-        };
         let mut all_run = Run::start(rc_reference(), &all).unwrap();
-        let mut later_run = Run::start(rc_reference(), &later).unwrap();
         await_snapshot(&mut all_run, |snapshot| snapshot.state == State::Completed);
-        await_snapshot(&mut later_run, |snapshot| {
-            snapshot.state == State::Completed
-        });
+        let full_readings = &all_run.snapshot.latest.as_ref().unwrap().solution.readings;
+        let expected_samples = [(1, 1e-3), (2, 2e-3), (3, 2.5e-3)];
 
-        assert_eq!(
-            later_run
-                .snapshot
-                .history
-                .iter()
-                .map(|sample| (sample.step, sample.time))
-                .collect::<Vec<_>>(),
-            [(2, 2e-3), (3, 2.5e-3)]
-        );
-        let all = all_run.snapshot.latest.as_ref().unwrap();
-        let later = later_run.snapshot.latest.as_ref().unwrap();
-        assert_eq!((later.step, later.time), (3, 2.5e-3));
-        assert_eq!(later.solution.readings.len(), all.solution.readings.len());
-        for (later, all) in later.solution.readings.iter().zip(&all.solution.readings) {
-            assert_eq!(later.voltage, all.voltage);
-            assert_eq!(later.current, all.current);
-            assert_eq!(later.resistor_power, all.resistor_power);
+        for (save_from, skipped) in [(1.5e-3, 1), (all.end, 2)] {
+            let later = Settings { save_from, ..all };
+            let mut run = Run::start(rc_reference(), &later).unwrap();
+            await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+            assert_eq!(
+                run.snapshot
+                    .history
+                    .iter()
+                    .map(|sample| (sample.step, sample.time))
+                    .collect::<Vec<_>>(),
+                expected_samples[skipped..]
+            );
+            let last = run.snapshot.latest.as_ref().unwrap();
+            assert_eq!((last.step, last.time), (3, all.end));
+            assert_eq!(last.solution.readings.len(), full_readings.len());
+            for (reading, full) in last.solution.readings.iter().zip(full_readings) {
+                assert_eq!(reading.voltage, full.voltage);
+                assert_eq!(reading.current, full.current);
+                assert_eq!(reading.resistor_power, full.resistor_power);
+            }
         }
     }
 
@@ -997,13 +993,13 @@ mod tests {
     }
 
     #[test]
-    fn failed_transient_step_publishes_its_diagnostics_and_attempted_time() {
+    fn failed_transient_step_before_save_window_reports_diagnostics_and_attempted_time() {
         let mut circuit = rc_reference();
         circuit.components[2].value = f64::MAX;
         let settings = Settings {
             timestep: 1e-3,
             end: 2e-3,
-            save_from: 0.0,
+            save_from: 2e-3,
             ..Settings::default()
         };
         let mut run = Run::start(circuit, &settings).unwrap();
