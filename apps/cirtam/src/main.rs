@@ -6,6 +6,7 @@ mod palette;
 mod resistance;
 mod simulation;
 mod simulation_ui;
+mod style;
 mod telemetry;
 mod wiring;
 
@@ -26,11 +27,14 @@ fn main() -> eframe::Result<()> {
                 })
                 .as_deref()
             {
-                Some("light") => eframe::egui::Theme::Light,
-                _ => eframe::egui::Theme::Dark,
+                Some("dark") => eframe::egui::Theme::Dark,
+                _ => eframe::egui::Theme::Light,
             };
             cc.egui_ctx.set_theme(theme);
             install_fonts(&cc.egui_ctx);
+            style::apply(&cc.egui_ctx);
+            #[cfg(windows)]
+            style::apply_title_bar(&cc.egui_ctx, cc);
             Ok(Box::new(app::Editor::default()))
         }),
     )

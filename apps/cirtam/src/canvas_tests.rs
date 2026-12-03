@@ -78,6 +78,48 @@ fn desktop_frame_output(
     (center, output)
 }
 
+#[test]
+fn terminal_numbers_clear_their_nodes_in_all_orientations() {
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    editor
+        .circuit
+        .components
+        .push(Component::new(Kind::Resistor, Point(0, 0)));
+
+    for rotation in 0..4 {
+        editor.circuit.components[0].rotation = rotation;
+        let (_, output) = desktop_frame_output(&ctx, &mut editor, vec![]);
+        let nodes: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                eframe::egui::Shape::Circle(circle) if circle.radius == 3.2 => Some(circle),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(nodes.len(), 2);
+        for (index, node) in nodes.into_iter().enumerate() {
+            let number = (index + 1).to_string();
+            let label = output.shapes.iter().find_map(|shape| match &shape.shape {
+                eframe::egui::Shape::Text(text) if text.galley.job.text == number => {
+                    Some(text.visual_bounding_rect())
+                }
+                _ => None,
+            });
+            let label = label.expect("each terminal has a number");
+            let edge = node.radius + node.stroke.width / 2.0;
+            if rotation % 2 == 0 {
+                assert!(label.top() > node.center.y + edge, "rotation {rotation}");
+                assert!((label.center().x - node.center.x).abs() < 2.0);
+            } else {
+                assert!(label.left() > node.center.x + edge, "rotation {rotation}");
+                assert!((label.center().y - node.center.y).abs() < 2.0);
+            }
+        }
+    }
+}
+
 fn desktop_click(ctx: &Context, editor: &mut Editor, pos: Pos2) {
     desktop_frame(
         ctx,

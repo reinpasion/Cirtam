@@ -1,42 +1,32 @@
-use crate::simulation::{Mode, Settings, Snapshot};
+use crate::simulation::{Settings, Snapshot};
 use cirtam_core::circuit::Circuit;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Stroke, StrokeKind};
 
 pub fn settings(ui: &mut egui::Ui, settings: &mut Settings) {
-    ui.horizontal_wrapped(|ui| {
-        ui.selectable_value(&mut settings.mode, Mode::Timed, "Timed");
-        ui.selectable_value(&mut settings.mode, Mode::Live, "Live");
-        ui.label("Timestep (s)");
-        ui.add(
-            egui::DragValue::new(&mut settings.timestep)
-                .speed(0.01)
-                .max_decimals(12),
-        );
-        match settings.mode {
-            Mode::Timed => {
-                ui.label("End time (s)");
-                ui.add(
-                    egui::DragValue::new(&mut settings.end)
-                        .speed(0.1)
-                        .max_decimals(12),
-                );
-                ui.label("Save results from (s)");
-                ui.add(
-                    egui::DragValue::new(&mut settings.save_from)
-                        .speed(0.1)
-                        .max_decimals(12),
-                );
-                ui.label("A final step may be shorter to reach the end time.");
-            }
-            Mode::Live => {
-                ui.checkbox(&mut settings.unlimited, "As fast as possible");
-                ui.add_enabled_ui(!settings.unlimited, |ui| {
-                    ui.label("Target speed (simulated s per real s)");
-                    ui.add(egui::DragValue::new(&mut settings.speed).speed(0.1));
-                });
-            }
-        }
-    });
+    egui::Grid::new("simulation-settings")
+        .num_columns(2)
+        .show(ui, |ui| {
+            ui.label("Timestep");
+            ui.add(
+                egui::DragValue::new(&mut settings.timestep)
+                    .speed(0.01)
+                    .max_decimals(12)
+                    .suffix(" s"),
+            );
+            ui.end_row();
+            ui.label("Live pacing");
+            ui.checkbox(&mut settings.unlimited, "As fast as possible");
+            ui.end_row();
+            ui.label("Target speed");
+            ui.add_enabled(
+                !settings.unlimited,
+                egui::DragValue::new(&mut settings.speed)
+                    .speed(0.1)
+                    .suffix(" simulated s per real s"),
+            );
+            ui.end_row();
+        });
+    ui.label("Timed runs may shorten the final step to reach the end time.");
 }
 
 fn step_points(samples: impl Iterator<Item = Pos2>) -> Vec<Pos2> {

@@ -1035,9 +1035,15 @@ fn draw_component(
         let pos = t.screen(point.offset(delta));
         painter.circle(pos, 3.2, t.palette.background, Stroke::new(1.8_f32, color));
         if c.kind != Kind::Ground {
+            // Keep upright numbers on the same screen side when the pins swap ends.
+            let (offset, align) = if axis.y == 0.0 {
+                (vec2(0.0, 6.0), Align2::CENTER_TOP)
+            } else {
+                (vec2(6.0, 0.0), Align2::LEFT_CENTER)
+            };
             painter.text(
-                pos + perpendicular * 6.0,
-                Align2::CENTER_TOP,
+                pos + offset,
+                align,
                 (i + 1).to_string(),
                 FontId::proportional(9.0),
                 color,

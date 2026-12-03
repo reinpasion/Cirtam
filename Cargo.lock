@@ -482,6 +482,7 @@ dependencies = [
  "eframe",
  "getrandom 0.3.4",
  "libc",
+ "raw-window-handle",
  "rfd",
  "windows-sys 0.61.2",
 ]

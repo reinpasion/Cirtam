@@ -172,7 +172,18 @@ impl Search {
         let results = Rect::from_min_size(pos2(field.left(), top), vec2(field.width(), height));
         let painter = egui::Painter::new(ctx.clone(), canvas.layer_id, results);
         let visuals = ui.visuals();
-        painter.rect_filled(results, 4, visuals.window_fill());
+        painter.rect_filled(results, 0, visuals.window_fill());
+        // Thin divider between the query and its results.
+        let divider = if show_below {
+            results.top()
+        } else {
+            results.bottom()
+        };
+        painter.hline(
+            results.x_range(),
+            divider,
+            visuals.widgets.noninteractive.bg_stroke,
+        );
         let rows = ((height / ROW_HEIGHT) as usize).max(1);
         let first = self.selected.saturating_sub(rows - 1);
         for index in first..count.max(1).min(first + rows) {
@@ -183,13 +194,18 @@ impl Search {
             let color = if count == 0 {
                 visuals.weak_text_color()
             } else if index == self.selected {
-                painter.rect_filled(row, 4, visuals.selection.bg_fill);
+                painter.rect_filled(row, 0, visuals.selection.bg_fill);
+                painter.rect_filled(
+                    Rect::from_min_size(row.min, vec2(2.0, row.height())),
+                    0,
+                    visuals.selection.stroke.color,
+                );
                 visuals.selection.stroke.color
             } else {
                 visuals.text_color()
             };
             painter.text(
-                row.left_center() + vec2(6.0, 0.0),
+                row.left_center() + vec2(8.0, 0.0),
                 egui::Align2::LEFT_CENTER,
                 actions
                     .get(index)

@@ -10,7 +10,7 @@ use cirtam_core::{
     persistence::{self, CIRTAM_EXTENSION},
     solver::Solution,
 };
-use eframe::egui::{self, Key};
+use eframe::egui::{self, vec2, Key};
 use std::{
     collections::{HashSet, VecDeque},
     io::Write,
@@ -20,6 +20,23 @@ use std::{
 
 const CIRCUIT_CLIPBOARD_MARKER: &str = "Cirtam circuit selection";
 const EDITOR_HISTORY_LIMIT: usize = 100;
+/// Fraction of full strength for unavailable toolbar icons.
+pub(crate) const DIM: f32 = 0.45;
+
+mod toolbar;
+
+fn item(label: &str, shortcut: &str) -> egui::Button<'static> {
+    egui::Button::new(label.to_owned()).shortcut_text(egui::RichText::new(shortcut).monospace())
+}
+
+fn checked_menu_item(ui: &mut egui::Ui, label: &str, checked: bool) -> egui::Response {
+    let mark = if checked { "✓" } else { "" };
+    let response = ui.add(egui::Button::new(label).shortcut_text(mark));
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Checkbox, ui.is_enabled(), checked, label)
+    });
+    response
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Item {
@@ -75,6 +92,7 @@ pub struct Editor {
     details: Option<Details>,
     pending: Option<FileAction>,
     allow_close: bool,
+    settings_open: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -119,6 +137,7 @@ impl Default for Editor {
             details: None,
             pending: None,
             allow_close: false,
+            settings_open: false,
         }
     }
 }
@@ -322,20 +341,23 @@ impl Editor {
             .default_pos(ctx.available_rect().right_top() + egui::vec2(-295.0, 24.0))
             .open(&mut open)
             .collapsible(false)
+            .default_width(2.0 * DETAIL_COLUMN + 24.0)
             .show(ctx, |ui| {
                 if self.design() {
-                    ui.horizontal(|ui| {
+                    egui::Grid::new("details-label").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
                         ui.label("Label");
                         ui.text_edit_singleline(&mut details.label);
+                        ui.end_row();
                     });
                     if kind == Kind::StepVoltage {
+                        egui::Grid::new("details-step").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
                         for (label, field, unit) in [
                             ("Initial voltage", &mut details.value, "V"),
                             ("Final voltage", &mut details.final_voltage, "V"),
                             ("Transition time", &mut details.transition_time, "s"),
                         ] {
+                            ui.label(label);
                             ui.horizontal(|ui| {
-                                ui.label(label);
                                 let input = ui.add(
                                     egui::TextEdit::singleline(field)
                                         .font(egui::TextStyle::Monospace),
@@ -348,13 +370,16 @@ impl Editor {
                                     input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 ui.monospace(unit);
                             });
+                            ui.end_row();
                         }
+                        });
                         ui.label(
                             "The source changes linearly from the initial to the final voltage.",
                         );
                     } else if let Some(unit) = kind.unit() {
-                        ui.horizontal(|ui| {
+                        egui::Grid::new("details-value").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
                             ui.label(if kind == Kind::Capacitor { "Capacitance" } else { "Value" });
+                            ui.horizontal(|ui| {
                             let input = ui.add(
                                 egui::TextEdit::singleline(&mut details.value)
                                     .font(egui::TextStyle::Monospace),
@@ -365,15 +390,18 @@ impl Editor {
                             }
                             apply |= input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                             ui.monospace(unit);
+                            });
+                            ui.end_row();
                         });
                     }
                     if kind == Kind::Resistor {
+                        egui::Grid::new("details-rating").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
                         for (label, field, unit) in [
                             ("Power rating", &mut details.power_rating, "W"),
                             ("Tolerance", &mut details.tolerance, "±%"),
                         ] {
+                            ui.label(label);
                             ui.horizontal(|ui| {
-                                ui.label(label);
                                 let input = ui.add(
                                     egui::TextEdit::singleline(field)
                                         .hint_text("Unspecified")
@@ -383,7 +411,9 @@ impl Editor {
                                     input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
                                 ui.monospace(unit);
                             });
+                            ui.end_row();
                         }
+                        });
                         ui.label("Changing nominal resistance or tolerance samples a new actual resistance.");
                     } else {
                         if kind.unit().is_none() && c.value != 0.0 {
@@ -446,30 +476,22 @@ impl Editor {
                         ui.label(&c.label);
                     }
                     let reading = solution.readings[details.index];
-                    ui.horizontal(|ui| {
-                        ui.label("Voltage");
-                        ui.monospace(format!("{} V", display_number(reading.voltage)));
-                    });
+                    detail_row(ui, "Voltage", format!("{} V", display_number(reading.voltage)));
                     if let Some(current) = reading.current {
-                        ui.horizontal(|ui| {
-                            ui.label("Current");
-                            ui.monospace(format!("{} A", display_number(current)));
-                        });
+                        detail_row(ui, "Current", format!("{} A", display_number(current)));
                         let power = reading.resistor_power.unwrap_or(reading.voltage * current);
-                        ui.horizontal(|ui| {
-                            ui.label(match (analysis, kind == Kind::Resistor) {
-                                (Analysis::Dc, true) => "DC dissipation",
-                                (Analysis::Dc, false) => "DC power",
-                                (Analysis::Transient, true) => "Transient dissipation",
-                                (Analysis::Transient, false) => "Transient power",
-                            });
-                            if power.is_finite() {
-                                ui.monospace(format!("{} W", display_number(power)));
-                            } else {
-                                ui.label("Out of range");
-                            }
-                        })
-                        .response
+                        let label = match (analysis, kind == Kind::Resistor) {
+                            (Analysis::Dc, true) => "DC dissipation",
+                            (Analysis::Dc, false) => "DC power",
+                            (Analysis::Transient, true) => "Transient dissipation",
+                            (Analysis::Transient, false) => "Transient power",
+                        };
+                        let value = if power.is_finite() {
+                            format!("{} W", display_number(power))
+                        } else {
+                            "Out of range".into()
+                        };
+                        detail_row(ui, label, value)
                         .on_hover_text("Positive power is absorbed. Negative power is delivered.");
                         if let Some(power) = reading.resistor_power {
                             show_resistor_results(ui, c, power);
@@ -849,21 +871,21 @@ impl Editor {
                 ui.menu_button("File", |ui| {
                     ui.add_enabled_ui(self.design() && !self.routing(), |ui| {
                         if ui.button("New").clicked() { self.file_action(FileAction::New); ui.close_menu(); }
-                        if ui.button("Open\tCtrl+O").clicked() { self.file_action(FileAction::Open); ui.close_menu(); }
-                        if ui.button("Save\tCtrl+S").clicked() { self.save(false); ui.close_menu(); }
-                        if ui.button("Save As\tCtrl+Shift+S").clicked() { self.save(true); ui.close_menu(); }
+                        if ui.add(item("Open", "Ctrl+O")).clicked() { self.file_action(FileAction::Open); ui.close_menu(); }
+                        if ui.add(item("Save", "Ctrl+S")).clicked() { self.save(false); ui.close_menu(); }
+                        if ui.add(item("Save As", "Ctrl+Shift+S")).clicked() { self.save(true); ui.close_menu(); }
                     });
                 });
                 ui.menu_button("Edit", |ui| {
                     ui.add_enabled_ui(self.design() && !self.routing(), |ui| {
-                        if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo\tCtrl+Z")).clicked() { self.history(false); ui.close_menu(); }
-                        if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo\tCtrl+Shift+Z / Ctrl+Y")).clicked() { self.history(true); ui.close_menu(); }
+                        if ui.add_enabled(!self.undo.is_empty(), item("Undo", "Ctrl+Z")).clicked() { self.history(false); ui.close_menu(); }
+                        if ui.add_enabled(!self.redo.is_empty(), item("Redo", "Ctrl+Shift+Z")).clicked() { self.history(true); ui.close_menu(); }
                         ui.separator();
                         let copyable = self.selection.iter().any(|item| !matches!(item, Item::Node(_)));
-                        if ui.add_enabled(copyable, egui::Button::new("Cut\tCtrl+X")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Cut); ui.close_menu(); }
-                        if ui.add_enabled(copyable, egui::Button::new("Copy\tCtrl+C")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Copy); ui.close_menu(); }
-                        if ui.add_enabled(self.clipboard.is_some(), egui::Button::new("Paste\tCtrl+V")).clicked() { self.paste(); ui.close_menu(); }
-                        if ui.add_enabled(!self.selection.is_empty(), egui::Button::new("Delete\tDel")).clicked() { self.delete(); ui.close_menu(); }
+                        if ui.add_enabled(copyable, item("Cut", "Ctrl+X")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Cut); ui.close_menu(); }
+                        if ui.add_enabled(copyable, item("Copy", "Ctrl+C")).clicked() { self.copy_selection(ui.ctx(), ClipboardAction::Copy); ui.close_menu(); }
+                        if ui.add_enabled(self.clipboard.is_some(), item("Paste", "Ctrl+V")).clicked() { self.paste(); ui.close_menu(); }
+                        if ui.add_enabled(!self.selection.is_empty(), item("Delete", "Del")).clicked() { self.delete(); ui.close_menu(); }
                         if let Some(&Item::Node(node)) = self.selection.iter().next().filter(|_| self.selection.len() == 1) {
                             if ui.button("Simplify bend").on_hover_text("Treat two segments as one wire and keep the bend in place").clicked() {
                                 let mut simplified = self.circuit.clone();
@@ -879,7 +901,7 @@ impl Editor {
                         }
                         ui.separator();
                         ui.add_enabled_ui(self.can_orient(), |ui| {
-                            if ui.button("Rotate\tR").clicked() { self.orient(Transform::Rotate); ui.close_menu(); }
+                            if ui.add(item("Rotate", "R")).clicked() { self.orient(Transform::Rotate); ui.close_menu(); }
                             ui.menu_button("Mirror", |ui| {
                                 if ui.button("Horizontal (left ↔ right)").clicked() { self.orient(Transform::MirrorHorizontal); ui.close_menu(); }
                                 if ui.button("Vertical (up ↔ down)").clicked() { self.orient(Transform::MirrorVertical); ui.close_menu(); }
@@ -894,80 +916,36 @@ impl Editor {
                 });
                 ui.menu_button("Simulation", |ui| {
                     let paused = self.active_run().is_some_and(|run| run.snapshot.state == State::Paused);
-                    if ui.add_enabled(self.design() || paused, egui::Button::new(if paused { "Resume\tSpace" } else { "Run\tSpace" })).clicked() { self.run(); ui.close_menu(); }
+                    if ui.add_enabled(self.design() || paused, item(if paused { "Resume" } else { "Run" }, "Space")).clicked() { self.run(); ui.close_menu(); }
                     if let Simulation::Active(run) = &mut self.simulation {
                         if ui.add_enabled(run.snapshot.state == State::Running && !run.pause_pending, egui::Button::new("Pause")).clicked() { run.pause(); ui.close_menu(); }
                     }
-                    if ui.add_enabled(!self.design(), egui::Button::new("Stop\tEsc")).clicked() { self.stop(); ui.close_menu(); }
+                    if ui.add_enabled(!self.design(), item("Stop", "Esc")).clicked() { self.stop(); ui.close_menu(); }
                     ui.separator();
-                    ui.selectable_value(&mut self.sampling.mode, simulation::Mode::Timed, "Timed mode");
-                    ui.selectable_value(&mut self.sampling.mode, simulation::Mode::Live, "Live mode");
+                    ui.add_enabled_ui(self.design(), |ui| {
+                        for (mode, label) in [(simulation::Mode::Live, "Live"), (simulation::Mode::Timed, "Timed")] {
+                            if checked_menu_item(ui, label, self.sampling.mode == mode).clicked() { self.sampling.mode = mode; ui.close_menu(); }
+                        }
+                    });
+                    ui.separator();
+                    if ui.add_enabled(self.design(), egui::Button::new("Settings…")).clicked() { self.settings_open = true; ui.close_menu(); }
                 });
                 ui.menu_button("Preferences", |ui| {
-                    let mut dark = ctx.theme() == egui::Theme::Dark;
-                    if ui.checkbox(&mut dark, "Dark mode").changed() {
+                    let dark = ctx.theme() == egui::Theme::Dark;
+                    if checked_menu_item(ui, "Dark mode", dark).clicked() {
+                        let dark = !dark;
                         ctx.set_theme(if dark { egui::Theme::Dark } else { egui::Theme::Light });
                         if let Err(error) = crate::save_theme(dark) { self.notice = format!("Theme preference could not be saved. {error}"); }
                     }
-                    if ui.checkbox(&mut self.dynamic_search, "Dynamic Search").changed() {
+                    if checked_menu_item(ui, "Dynamic Search", self.dynamic_search).clicked() {
+                        self.dynamic_search = !self.dynamic_search;
                         self.palette = None;
                         if let Err(error) = crate::save_dynamic_search(self.dynamic_search) { self.notice = format!("Dynamic Search preference could not be saved. {error}"); }
                     }
                 });
             });
         });
-        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                if ui
-                    .selectable_label(matches!(self.tool, Tool::Select), "Select")
-                    .clicked()
-                {
-                    self.tool = Tool::Select;
-                }
-                if ui
-                    .add_enabled(
-                        self.design() && !self.routing(),
-                        egui::Button::new("Wire").selected(matches!(self.tool, Tool::Wire(_))),
-                    )
-                    .clicked()
-                {
-                    self.tool = Tool::Wire(None);
-                }
-                ui.separator();
-                let paused = self
-                    .active_run()
-                    .is_some_and(|run| run.snapshot.state == State::Paused);
-                if ui
-                    .add_enabled(
-                        self.design() || paused,
-                        egui::Button::new(if paused { "Resume" } else { "Run" }),
-                    )
-                    .clicked()
-                {
-                    self.run();
-                }
-                if let Simulation::Active(run) = &mut self.simulation {
-                    if ui
-                        .add_enabled(
-                            run.snapshot.state == State::Running && !run.pause_pending,
-                            egui::Button::new("Pause"),
-                        )
-                        .clicked()
-                    {
-                        run.pause();
-                    }
-                }
-                if ui
-                    .add_enabled(!self.design(), egui::Button::new("Stop"))
-                    .clicked()
-                {
-                    self.stop();
-                }
-            });
-            ui.add_enabled_ui(self.design(), |ui| {
-                simulation_ui::settings(ui, &mut self.sampling)
-            });
-        });
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| self.toolbar(ui));
     }
 
     fn copy_selection(&mut self, ctx: &egui::Context, action: ClipboardAction) {
@@ -1162,61 +1140,111 @@ impl Editor {
 
     fn status(&self, ctx: &egui::Context) {
         egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let cpu = self.cpu.percent.map_or_else(
-                    || "Cirtam CPU —".into(),
-                    |cpu| format!("Cirtam CPU {cpu:.1}%"),
-                );
-                ui.monospace(cpu)
-                    .on_hover_text("Cirtam process only. 100% equals one logical core.");
-                ui.separator();
-                let analysis = self
-                    .active_run()
-                    .map(|run| run.snapshot.analysis)
-                    .or_else(|| self.last_solve.map(|(analysis, _)| analysis))
-                    .unwrap_or(Analysis::Dc);
-                let name = analysis_name(analysis);
-                let solve = match self.last_solve {
-                    Some((kind, elapsed)) if kind == analysis => {
-                        format!("Last {name} {:.3} ms", elapsed.as_secs_f64() * 1000.0)
-                    }
-                    _ => format!("Last {name} —"),
-                };
-                ui.monospace(solve);
-                ui.separator();
-                if let Some(run) = self.active_run() {
-                    ui.monospace(if run.pause_pending {
-                        "Pausing"
-                    } else {
-                        run.snapshot.state.label()
-                    });
-                    if let Some(sample) = &run.snapshot.latest {
-                        let label = if run.snapshot.state == State::Failed {
-                            "Last good step"
-                        } else {
-                            "Step"
-                        };
-                        ui.monospace(format!("{label} {} · {:.9} s", sample.step, sample.time));
-                    }
-                    if let Some(time) = run.snapshot.failed_time {
-                        ui.monospace(format!("Solve failed at {time:.9} s"));
-                    }
-                    ui.separator();
+            let analysis = self
+                .active_run()
+                .map(|run| run.snapshot.analysis)
+                .or_else(|| self.last_solve.map(|(analysis, _)| analysis))
+                .unwrap_or(Analysis::Dc);
+            let name = analysis_name(analysis);
+            let cpu = self.cpu.percent.map_or_else(
+                || "Cirtam CPU —".into(),
+                |cpu| format!("Cirtam CPU {cpu:.1}%"),
+            );
+            let solve = match self.last_solve {
+                Some((kind, elapsed)) if kind == analysis => {
+                    format!("Last {name} {:.3} ms", elapsed.as_secs_f64() * 1000.0)
                 }
-                ui.monospace(format!("Zoom {:.0}%", self.view.zoom_percent()));
-                ui.separator();
-                ui.monospace(if self.circuit != self.saved {
-                    "Unsaved"
-                } else if self.path.is_some() {
-                    "Saved"
-                } else {
-                    "New circuit"
-                });
-            });
-            if !self.notice.is_empty() {
-                ui.label(&self.notice);
+                _ => format!("Last {name} —"),
+            };
+            let mut step = String::new();
+            if let Some(run) = self.active_run() {
+                if let Some(time) = run.snapshot.failed_time {
+                    step = format!("Solve failed at {time:.9} s");
+                } else if let Some(sample) = &run.snapshot.latest {
+                    step = format!("Step {} · {:.9} s", sample.step, sample.time);
+                }
             }
+            let file = if self.circuit != self.saved {
+                "Unsaved"
+            } else if self.path.is_some() {
+                "Saved"
+            } else {
+                "New circuit"
+            };
+            let mode = match self.sampling.mode {
+                simulation::Mode::Timed => "Timed",
+                simulation::Mode::Live => "Live",
+            };
+            let state = match self.active_run() {
+                None => "Design",
+                Some(run) if run.pause_pending => "Pausing",
+                Some(run) => run.snapshot.state.label(),
+            };
+            // Fixed character widths keep each readout in place as values change.
+            let cells = [
+                (
+                    cpu,
+                    17,
+                    Some("Cirtam process only. 100% equals one logical core."),
+                ),
+                (solve, 26, None),
+                (step, 34, None),
+                (format!("Zoom {:.0}%", self.view.zoom_percent()), 10, None),
+                (file.to_owned(), 12, None),
+            ];
+            let mono = egui::TextStyle::Monospace.resolve(ui.style());
+            let glyph = ui.fonts(|fonts| fonts.glyph_width(&mono, '0'));
+            let spacing = ui.spacing().item_spacing.x;
+            let right: f32 = cells.iter().map(|c| c.1 as f32 * glyph + spacing).sum();
+            let height = ui.spacing().interact_size.y;
+            ui.horizontal(|ui| {
+                ui.set_height(height);
+                ui.label(format!("{mode} · {state}"));
+                // The notice slot takes whatever the telemetry leaves, and never grows the bar.
+                let slot = (ui.available_width() - right).max(0.0);
+                ui.allocate_ui_with_layout(
+                    vec2(slot, height),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        let notice = ui.add(egui::Label::new(&self.notice).truncate());
+                        if !self.notice.is_empty() {
+                            notice.on_hover_text(&self.notice);
+                        }
+                    },
+                );
+                for (text, chars, tip) in cells {
+                    let width = chars as f32 * glyph;
+                    let response = ui
+                        .allocate_ui_with_layout(
+                            vec2(width, height),
+                            egui::Layout::right_to_left(egui::Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(egui::RichText::new(text).monospace())
+                                        .truncate(),
+                                )
+                            },
+                        )
+                        .inner;
+                    if let Some(tip) = tip {
+                        response.on_hover_text(tip);
+                    }
+                }
+            });
         });
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if self.settings_open && !self.design() {
+            self.settings_open = false;
+        }
+        let mut open = self.settings_open;
+        egui::Window::new("Simulation settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| simulation_ui::settings(ui, &mut self.sampling));
+        self.settings_open = open;
     }
 
     fn confirm(&mut self, ctx: &egui::Context) {
@@ -1275,6 +1303,7 @@ impl Editor {
         }
         self.diagnostics_window(ctx, workspace);
         self.details_window(ctx);
+        self.settings_window(ctx);
         let menu_open = ctx.memory(|memory| memory.any_popup_open());
         let search_field = if self.pending.is_none()
             && !self.routing()
@@ -1320,7 +1349,13 @@ impl Editor {
 
 impl eframe::App for Editor {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        let previous_theme = ctx.theme();
         self.frame(ctx);
+        #[cfg(windows)]
+        if ctx.theme() != previous_theme {
+            crate::style::apply_title_bar(ctx, _frame);
+        }
     }
 }
 
@@ -1333,6 +1368,22 @@ fn optional_rating(input: &str, name: &str) -> Result<Option<f64>, String> {
         .parse()
         .map(Some)
         .map_err(|_| format!("{name} must be a number or left blank."))
+}
+
+const DETAIL_COLUMN: f32 = 130.0;
+
+/// Label on the left, monospace value on the right.
+fn detail_row(ui: &mut egui::Ui, label: &str, value: String) -> egui::Response {
+    egui::Grid::new(("detail-row", label))
+        .min_col_width(DETAIL_COLUMN)
+        .show(ui, |ui| {
+            ui.label(label);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.monospace(value)
+            });
+            ui.end_row();
+        })
+        .response
 }
 
 fn show_resistor_results(ui: &mut egui::Ui, resistor: &Component, power: f64) {
@@ -1351,10 +1402,7 @@ fn show_resistor_results(ui: &mut egui::Ui, resistor: &Component, power: f64) {
         ("Actual resistance", Some(actual)),
         ("Wattage limit", rating),
     ] {
-        ui.horizontal(|ui| {
-            ui.label(label);
-            ui.monospace(value.as_deref().unwrap_or("Unspecified"));
-        });
+        detail_row(ui, label, value.unwrap_or_else(|| "Unspecified".into()));
     }
     if ratings.power_watts.is_some_and(|rating| power > rating) {
         ui.colored_label(ui.visuals().error_fg_color, "Power rating exceeded");
@@ -2004,8 +2052,8 @@ mod interaction_tests {
                 .iter()
                 .filter(|shape| matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Wire"))
                 .count(),
-            2,
-            "Wire should appear in the toolbar and search results"
+            1,
+            "Wire should appear only in search results"
         );
         let output = frame(
             &mut editor,
@@ -2211,7 +2259,7 @@ mod interaction_tests {
         assert!(editor.view.zoom_percent() > 100.0);
 
         click_text(&mut editor, &ctx, "Simulation");
-        click_text(&mut editor, &ctx, "Live mode");
+        click_text(&mut editor, &ctx, "Live");
         assert!(matches!(editor.sampling.mode, simulation::Mode::Live));
     }
 
