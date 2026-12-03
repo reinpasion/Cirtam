@@ -38,7 +38,7 @@ fn transient_config_requires_a_positive_finite_timestep() {
     for valid in [f64::MIN_POSITIVE, 1e-9, 0.1, 1e9] {
         assert!(TransientConfig::new(valid).is_ok(), "{valid}");
     }
-    assert_eq!(TransientConfig::new(1e-3).unwrap().timestep_seconds, 1e-3);
+    assert_eq!(TransientConfig::new(1e-3).unwrap().timestep_seconds(), 1e-3);
 }
 
 #[test]
@@ -227,6 +227,59 @@ fn nonfinite_resistor_power_rolls_back_the_entire_step() {
 }
 
 #[test]
+fn resistor_overload_returns_readings_commits_state_and_clears_on_next_step() {
+    let mut circuit = series_rc(0.0);
+    circuit.components[2].ratings.power_watts = Some(0.075);
+    let dt = TransientConfig::new(1e-3).unwrap();
+    let mut state = TransientState::initial(&circuit);
+
+    let first = state.step_backward_euler(&circuit, dt).unwrap();
+    let first_cap = first.readings[1];
+    let first_res = first.readings[2];
+    let first_power = first_res.resistor_power.unwrap();
+    let expected_first_cap = 10.0_f64 / 11.0;
+    let expected_first_power = (10.0 - expected_first_cap).powi(2) / 1000.0;
+    assert_eq!(state.time_seconds, 1e-3);
+    assert_eq!(first.readings[0].voltage, 10.0);
+    assert!((first_cap.voltage - expected_first_cap).abs() < 1e-12);
+    assert!((first_res.voltage - (10.0 - expected_first_cap)).abs() < 1e-12);
+    assert!((first_power - expected_first_power).abs() < 1e-12);
+    assert!(first_power > 0.075);
+    assert_eq!(state.capacitor_voltage(1), Some(first_cap.voltage));
+    assert_eq!(first.diagnostics.len(), 1, "{:?}", first.diagnostics);
+    assert_eq!(first.diagnostics[0].severity, Severity::Serious);
+    assert_eq!(first.diagnostics[0].location, Some(Location::Component(2)));
+    assert!(
+        first.diagnostics[0]
+            .message
+            .contains("Transient dissipation")
+            && first.diagnostics[0].message.contains("exceeds")
+            && first.diagnostics[0].message.contains("0.075 W"),
+        "{}",
+        first.diagnostics[0].message
+    );
+
+    let second = state.step_backward_euler(&circuit, dt).unwrap();
+    let second_cap = second.readings[1];
+    let second_res = second.readings[2];
+    let second_power = second_res.resistor_power.unwrap();
+    let expected_second_cap = (expected_first_cap + 0.1 * 10.0) / 1.1;
+    let expected_second_power = (10.0 - expected_second_cap).powi(2) / 1000.0;
+    assert!((state.time_seconds - 2e-3).abs() < 1e-12);
+    assert_eq!(second.readings[0].voltage, 10.0);
+    assert!((second_cap.voltage - expected_second_cap).abs() < 1e-12);
+    assert!((second_res.voltage - (10.0 - expected_second_cap)).abs() < 1e-12);
+    assert!((second_power - expected_second_power).abs() < 1e-12);
+    assert!(second_power < 0.075);
+    assert_eq!(state.capacitor_voltage(1), Some(second_cap.voltage));
+    assert!(
+        second.diagnostics.is_empty(),
+        "overload diagnostic should clear once dissipation drops below rating: {:?}",
+        second.diagnostics
+    );
+}
+
+#[test]
 fn equation_failure_reports_out_of_range_equations_without_readings_or_state_change() {
     let mut circuit = series_rc(0.0);
     circuit.components[2].value = f64::MIN_POSITIVE;
@@ -282,7 +335,7 @@ fn repeated_charging_steps_follow_the_backward_euler_recurrence() {
     let circuit = series_rc(0.0);
     let dt = TransientConfig::new(1e-3).unwrap();
     let rc = 1e3 * 10e-6;
-    let q = 1.0 / (1.0 + dt.timestep_seconds / rc);
+    let q = 1.0 / (1.0 + dt.timestep_seconds() / rc);
     let mut state = TransientState::initial(&circuit);
     let mut last = None;
 
@@ -293,14 +346,15 @@ fn repeated_charging_steps_follow_the_backward_euler_recurrence() {
         let current = capacitor.current.unwrap();
         let expected = 10.0 * (1.0 - q.powi(step));
 
-        assert!((state.time_seconds - step as f64 * dt.timestep_seconds).abs() < 1e-12);
+        assert!((state.time_seconds - step as f64 * dt.timestep_seconds()).abs() < 1e-12);
         assert!(
             (capacitor.voltage - expected).abs() < 1e-12,
             "step {step}: {} V",
             capacitor.voltage
         );
         assert!(
-            (current - (capacitor.voltage - previous) / dt.timestep_seconds * 10e-6).abs() < 1e-12
+            (current - (capacitor.voltage - previous) / dt.timestep_seconds() * 10e-6).abs()
+                < 1e-12
         );
         assert!(current > 0.0);
         assert!(capacitor.voltage > previous);
@@ -324,7 +378,7 @@ fn repeated_discharging_steps_follow_the_backward_euler_recurrence() {
     circuit.components[0].step.as_mut().unwrap().final_volts = 0.0;
     let dt = TransientConfig::new(1e-3).unwrap();
     let rc = 1e3 * 10e-6;
-    let q = 1.0 / (1.0 + dt.timestep_seconds / rc);
+    let q = 1.0 / (1.0 + dt.timestep_seconds() / rc);
     let mut state = TransientState::initial(&circuit);
     state.commit_capacitor_voltage(1, 10.0).unwrap();
     let mut last = None;
@@ -336,14 +390,15 @@ fn repeated_discharging_steps_follow_the_backward_euler_recurrence() {
         let current = capacitor.current.unwrap();
         let expected = 10.0 * q.powi(step);
 
-        assert!((state.time_seconds - step as f64 * dt.timestep_seconds).abs() < 1e-12);
+        assert!((state.time_seconds - step as f64 * dt.timestep_seconds()).abs() < 1e-12);
         assert!(
             (capacitor.voltage - expected).abs() < 1e-12,
             "step {step}: {} V",
             capacitor.voltage
         );
         assert!(
-            (current - (capacitor.voltage - previous) / dt.timestep_seconds * 10e-6).abs() < 1e-12
+            (current - (capacitor.voltage - previous) / dt.timestep_seconds() * 10e-6).abs()
+                < 1e-12
         );
         assert!(current < 0.0);
         assert!(capacitor.voltage < previous);

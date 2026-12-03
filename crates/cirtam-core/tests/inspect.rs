@@ -60,7 +60,7 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
         }
     }));
     assert_eq!(initialize["result"]["protocolVersion"], "2025-11-25");
-    assert_eq!(initialize["result"]["serverInfo"]["version"], "0.0.12");
+    assert_eq!(initialize["result"]["serverInfo"]["version"], "0.0.13");
     assert_eq!(initialize["result"]["capabilities"]["tools"], json!({}));
     exchange(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
@@ -114,7 +114,12 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
     let error = &diagnostic["diagnostics"][0];
     assert_eq!(error["severity"], "serious");
     assert_eq!(error["location"], json!({"kind": "component", "index": 1}));
-    assert!(error["message"].as_str().unwrap().contains("Capacitor"));
+    let message = error["message"].as_str().unwrap();
+    assert!(message.contains("Capacitor"), "{message}");
+    assert!(message.contains("transient analysis"), "{message}");
+    assert!(message.contains("Timed mode"), "{message}");
+    assert!(message.contains("desktop app"), "{message}");
+    assert!(!message.contains("later release"), "{message}");
     let nets = diagnostic["nets"].as_array().unwrap();
     assert_eq!(nets.len(), 4);
     for (nodes, wires, component, label) in [

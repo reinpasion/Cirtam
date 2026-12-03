@@ -1,6 +1,6 @@
 use cirtam_core::{
     circuit::{parse_seconds, Circuit, Kind, StepSettings},
-    diagnostics::Location,
+    diagnostics::{Location, Severity},
     persistence, solver,
 };
 use serde_json::{json, Value};
@@ -139,13 +139,18 @@ fn older_documents_keep_working_and_malformed_step_settings_load_for_repair() {
 }
 
 #[test]
-fn step_voltage_sources_report_unsupported_transient_analysis_but_dc_sources_still_run() {
+fn step_voltage_sources_explain_timed_transient_analysis_while_dc_sources_still_run() {
     let circuit = step_circuit();
     let diagnostics = solver::solve(&circuit).unwrap_err();
     assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].severity, Severity::Serious);
     assert_eq!(diagnostics[0].location, Some(Location::Component(0)));
-    assert!(diagnostics[0].message.contains("Transient analysis"));
-    assert!(diagnostics[0].message.contains("step voltage source"));
+    let message = &diagnostics[0].message;
+    assert!(message.contains("Step voltage source"), "{message}");
+    assert!(message.contains("transient analysis"), "{message}");
+    assert!(message.contains("Timed mode"), "{message}");
+    assert!(message.contains("desktop app"), "{message}");
+    assert!(!message.contains("not available"), "{message}");
 
     let divider = persistence::decode(DIVIDER).unwrap();
     solver::solve(&divider).unwrap();

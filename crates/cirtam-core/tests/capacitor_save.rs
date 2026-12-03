@@ -1,6 +1,6 @@
 use cirtam_core::{
     circuit::{Circuit, Component, Kind, Point, Wire},
-    diagnostics::Location,
+    diagnostics::{Location, Severity},
     persistence, solver,
 };
 use serde_json::{json, Value};
@@ -64,13 +64,19 @@ fn wired_capacitor_round_trips_with_values_geometry_and_terminal_ids() {
 }
 
 #[test]
-fn saved_capacitor_circuits_stay_blocked_from_simulation() {
+fn saved_capacitor_circuits_explain_timed_transient_analysis_in_dc_solve() {
     let saved = persistence::encode(&series_capacitor()).unwrap();
     let reopened = persistence::decode(&saved).unwrap();
     let diagnostics = solver::solve(&reopened).unwrap_err();
     assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].severity, Severity::Serious);
     assert_eq!(diagnostics[0].location, Some(Location::Component(1)));
-    assert!(diagnostics[0].message.contains("Capacitor simulation"));
+    let message = &diagnostics[0].message;
+    assert!(message.contains("Capacitor"), "{message}");
+    assert!(message.contains("transient analysis"), "{message}");
+    assert!(message.contains("Timed mode"), "{message}");
+    assert!(message.contains("desktop app"), "{message}");
+    assert!(!message.contains("later release"), "{message}");
 }
 
 #[test]

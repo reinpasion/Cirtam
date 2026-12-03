@@ -1,5 +1,5 @@
 use crate::{
-    simulation::{self, Run, Sample, Settings, State},
+    simulation::{self, Analysis, Run, Sample, Settings, State},
     simulation_ui,
     wiring::{self, Target, Transform},
 };
@@ -62,7 +62,7 @@ pub struct Editor {
     sampling: Settings,
     trace: simulation_ui::TraceSelection,
     cpu: crate::telemetry::CpuUsage,
-    last_solve: Option<Duration>,
+    last_solve: Option<(Analysis, Duration)>,
     pub view: crate::canvas::View,
     pub notice: String,
     undo: VecDeque<Circuit>,
@@ -225,6 +225,12 @@ impl Editor {
                 self.clear_interaction();
                 self.notice.clear();
                 self.trace = simulation_ui::TraceSelection::default();
+                if self
+                    .last_solve
+                    .is_some_and(|(analysis, _)| analysis != run.snapshot.analysis)
+                {
+                    self.last_solve = None;
+                }
                 self.simulation = Simulation::Active(run);
             }
             Err(error) => self.notice = error,
@@ -235,7 +241,7 @@ impl Editor {
         if let Simulation::Active(run) = &mut self.simulation {
             run.poll();
             if let Some(duration) = run.snapshot.solve_duration {
-                self.last_solve = Some(duration);
+                self.last_solve = Some((run.snapshot.analysis, duration));
             }
         }
     }
@@ -413,11 +419,19 @@ impl Editor {
                         }
                     }
                     let failed = self.active_run().is_some_and(|run| run.snapshot.state == State::Failed);
+                    let analysis = self
+                        .active_run()
+                        .map_or(Analysis::Dc, |run| run.snapshot.analysis);
                     let Some(sample) = self.latest_sample() else {
-                        ui.label(if failed {
-                            "DC solve failed before the first reading. See Diagnostics."
-                        } else {
-                            "Waiting for a DC reading."
+                        ui.label(match (failed, analysis) {
+                            (true, Analysis::Dc) => {
+                                "DC solve failed before the first reading. See Diagnostics."
+                            }
+                            (false, Analysis::Dc) => "Waiting for a DC reading.",
+                            (true, Analysis::Transient) => {
+                                "Transient step failed before the first reading. See Diagnostics."
+                            }
+                            (false, Analysis::Transient) => "Waiting for a transient reading.",
                         });
                         return;
                     };
@@ -443,10 +457,11 @@ impl Editor {
                         });
                         let power = reading.resistor_power.unwrap_or(reading.voltage * current);
                         ui.horizontal(|ui| {
-                            ui.label(if kind == Kind::Resistor {
-                                "DC dissipation"
-                            } else {
-                                "DC power"
+                            ui.label(match (analysis, kind == Kind::Resistor) {
+                                (Analysis::Dc, true) => "DC dissipation",
+                                (Analysis::Dc, false) => "DC power",
+                                (Analysis::Transient, true) => "Transient dissipation",
+                                (Analysis::Transient, false) => "Transient power",
                             });
                             if power.is_finite() {
                                 ui.monospace(format!("{} W", display_number(power)));
@@ -1155,10 +1170,18 @@ impl Editor {
                 ui.monospace(cpu)
                     .on_hover_text("Cirtam process only. 100% equals one logical core.");
                 ui.separator();
-                let solve = self.last_solve.map_or_else(
-                    || "Last DC —".into(),
-                    |elapsed| format!("Last DC {:.3} ms", elapsed.as_secs_f64() * 1000.0),
-                );
+                let analysis = self
+                    .active_run()
+                    .map(|run| run.snapshot.analysis)
+                    .or_else(|| self.last_solve.map(|(analysis, _)| analysis))
+                    .unwrap_or(Analysis::Dc);
+                let name = analysis_name(analysis);
+                let solve = match self.last_solve {
+                    Some((kind, elapsed)) if kind == analysis => {
+                        format!("Last {name} {:.3} ms", elapsed.as_secs_f64() * 1000.0)
+                    }
+                    _ => format!("Last {name} —"),
+                };
                 ui.monospace(solve);
                 ui.separator();
                 if let Some(run) = self.active_run() {
@@ -1245,8 +1268,10 @@ impl Editor {
         let workspace = panel.response.rect;
         let canvas = panel.inner;
         if let Simulation::Active(run) = &self.simulation {
-            self.trace
-                .show(ctx, workspace, &self.circuit, &run.snapshot);
+            if run.snapshot.analysis == Analysis::Dc {
+                self.trace
+                    .show(ctx, workspace, &self.circuit, &run.snapshot);
+            }
         }
         self.diagnostics_window(ctx, workspace);
         self.details_window(ctx);
@@ -1375,6 +1400,13 @@ fn write_save(path: &std::path::Path, text: &str) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&temp);
     }
     result
+}
+
+fn analysis_name(analysis: Analysis) -> &'static str {
+    match analysis {
+        Analysis::Dc => "DC",
+        Analysis::Transient => "transient",
+    }
 }
 
 pub fn display_metric(value: f64) -> String {
@@ -2232,6 +2264,7 @@ mod interaction_tests {
     fn canvas_typing_respects_panel_boundaries_and_text_focus() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
+        editor.dynamic_search = true;
         let canvas = egui::pos2(500.0, 350.0);
         let output = frame(&mut editor, &ctx, vec![]);
         for outside in [
@@ -2275,6 +2308,7 @@ mod interaction_tests {
     fn canvas_search_yields_to_unsaved_dialog() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
+        editor.dynamic_search = true;
         frame(&mut editor, &ctx, vec![]);
         let output = frame(
             &mut editor,
@@ -2363,6 +2397,7 @@ mod interaction_tests {
     fn canvas_search_arrows_keep_selection_on_move_and_canvas_remains_interactive() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
+        editor.dynamic_search = true;
         frame(&mut editor, &ctx, vec![]);
         let center = ctx
             .read_response(editor.view.focus_id.unwrap())
@@ -3207,25 +3242,73 @@ mod interaction_tests {
         );
     }
 
-    #[test]
-    fn step_source_run_reports_unsupported_transient_analysis() {
+    fn step_source_circuit() -> Circuit {
         let mut circuit =
             persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
         circuit.components[0].kind = Kind::StepVoltage;
         circuit.components[0].value = 0.0;
         circuit.components[0].step = Some(cirtam_core::circuit::StepSettings::default());
         circuit.make_connections_explicit();
+        circuit
+    }
+
+    #[test]
+    fn live_step_source_run_requires_timed_mode() {
+        let circuit = step_source_circuit();
         let edited = circuit.clone();
         let mut editor = Editor {
             saved: circuit.clone(),
             circuit,
+            sampling: Settings {
+                mode: simulation::Mode::Live,
+                ..Settings::default()
+            },
             ..Editor::default()
         };
 
         editor.run();
         assert!(editor.design());
         assert_eq!(editor.circuit, edited);
-        assert!(editor.notice.contains("Transient analysis"));
+        assert!(editor.notice.contains("Timed mode"), "{}", editor.notice);
+    }
+
+    #[test]
+    fn timed_step_source_run_reports_transient_results() {
+        let ctx = egui::Context::default();
+        let circuit = step_source_circuit();
+        let edited = circuit.clone();
+        let mut editor = Editor {
+            saved: circuit.clone(),
+            circuit,
+            sampling: Settings {
+                timestep: 0.1,
+                end: 0.2,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+
+        editor.run();
+        assert!(!editor.design());
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        let sample = editor.latest_sample().unwrap();
+        assert_eq!(sample.time, 0.2);
+        assert_eq!(sample.solution.readings[0].voltage, 10.0);
+        assert_eq!(
+            editor.active_run().unwrap().snapshot.analysis,
+            Analysis::Transient
+        );
+        assert_eq!(editor.circuit, edited);
+
+        editor.open_details(0, false);
+        let output = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&output, "Reading at 0.200000000 s"));
+        assert!(shows_text(&output, "Transient power"));
+        let status = frame(&mut editor, &ctx, vec![]);
+        assert!(status.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("Last transient")
+        )));
     }
 
     #[test]
@@ -3392,7 +3475,7 @@ mod interaction_tests {
     }
 
     #[test]
-    fn wired_capacitor_saves_and_reopens_but_still_cannot_run() {
+    fn wired_capacitor_saves_and_reopens_for_timed_transient_runs() {
         let path = temp_crtm_path("capacitor-save");
         let original = include_str!("../../../examples/divider.crtm");
         std::fs::write(&path, original).unwrap();
@@ -3448,12 +3531,18 @@ mod interaction_tests {
         );
 
         editor.run();
-        assert!(editor.design());
-        assert!(editor.notice.contains("Capacitor simulation"));
+        assert!(!editor.design());
+        wait_for_run(&mut editor, |run| {
+            matches!(run.snapshot.state, State::Completed | State::Failed)
+        });
         assert_eq!(editor.circuit, edited);
+        assert_eq!(
+            editor.active_run().unwrap().snapshot.analysis,
+            Analysis::Transient
+        );
         let diagnostic = solver::solve(&edited).unwrap_err().remove(0);
+        assert_eq!(diagnostic.severity, Severity::Serious);
         assert_eq!(diagnostic.location, Some(Location::Component(index)));
-        assert_eq!(diagnostic.message, editor.notice);
     }
 
     #[test]
@@ -3538,5 +3627,108 @@ mod interaction_tests {
         assert!(editor.notice.starts_with("Save failed."));
         assert_ne!(editor.saved, edited);
         assert_eq!(editor.circuit, edited);
+    }
+
+    #[test]
+    fn transient_run_hides_dc_plot_while_keeping_readings_labels_diagnostics_and_history() {
+        use cirtam_core::circuit::{StepSettings, Wire};
+
+        let ctx = egui::Context::default();
+        let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
+        source.rotation = 1;
+        source.label = "V1".into();
+        source.value = 0.0;
+        source.step = Some(StepSettings {
+            final_volts: 10.0,
+            transition_seconds: 0.0,
+        });
+        let mut resistor = Component::new(Kind::Resistor, Point(-1, -2));
+        resistor.label = "R1".into();
+        resistor.value = 1000.0;
+        resistor.ratings.power_watts = Some(0.01);
+        let mut capacitor = Component::new(Kind::Capacitor, Point(4, 0));
+        capacitor.rotation = 1;
+        capacitor.label = "C1".into();
+        capacitor.value = 10e-6;
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+        let mut rc = Circuit {
+            connections: None,
+            components: vec![source, resistor, capacitor, ground],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-3, -2)),
+                Wire(Point(1, -2), Point(4, -2)),
+                Wire(Point(-6, 2), Point(-6, 4)),
+                Wire(Point(-6, 4), Point(4, 4)),
+                Wire(Point(4, 4), Point(4, 2)),
+            ],
+        };
+        rc.make_connections_explicit();
+
+        let mut editor = Editor {
+            circuit: rc.clone(),
+            saved: rc,
+            sampling: Settings {
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 10e-3,
+                save_from: 5e-3,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let transient_output = frame(&mut editor, &ctx, vec![]);
+
+        let has_substring = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text.contains(needle)
+                )
+            })
+        };
+
+        assert!(
+            !shows_text(&transient_output, "DC operating-point samples"),
+            "transient run must hide the DC plot"
+        );
+        assert!(has_substring(&transient_output, "Last transient "));
+        assert!(shows_text(&transient_output, "Transient power"));
+        assert!(shows_text(&transient_output, "Reading at 0.010000000 s"));
+        assert!(shows_text(&transient_output, "Diagnostics"));
+        assert!(has_substring(&transient_output, "Transient dissipation of"));
+
+        let run = editor.active_run().unwrap();
+        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(
+            run.snapshot
+                .history
+                .iter()
+                .map(|sample| sample.step)
+                .collect::<Vec<_>>(),
+            [5, 6, 7, 8, 9, 10]
+        );
+        let latest = run.snapshot.latest.as_ref().unwrap();
+        assert!(latest.solution.readings[2].voltage > 6.0);
+        assert!(latest.solution.readings[2].current.unwrap() > 0.003);
+
+        // Existing DC plot and its Voltage / Current options stay intact for DC runs.
+        editor.stop();
+        let divider = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        editor.circuit = divider.clone();
+        editor.saved = divider;
+        editor.sampling = Settings::default();
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let dc_output = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&dc_output, "DC operating-point samples"));
+        assert!(shows_text(&dc_output, "Voltage"));
+        assert!(shows_text(&dc_output, "Current"));
     }
 }

@@ -3,9 +3,10 @@
 The desktop editor places non-polarized capacitors with two terminals. New
 capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
 their capacitance, position, rotation, terminals, and wiring; the
-[save format](save-formats.md) documents the representation. The core advances
-a run through repeated fixed Backward Euler steps. Desktop transient runs are
-scheduled in the [roadmap](../docs/roadmap.md).
+[save format](save-formats.md) documents the representation. Cirtam 0.0.13
+uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
+capacitor. Transient plotting and Live transient runs remain scheduled in the
+[roadmap](../docs/roadmap.md).
 
 ## Capacitance entry
 
@@ -54,6 +55,33 @@ Companion evaluation uses the last stored voltage without changing it. The
 step solver commits the new time and capacitor voltages after a successful
 solve with finite readings.
 
+A step whose companion terms are zero or non-finite reports a serious
+diagnostic on the capacitor. A step whose linear equations are singular or
+numerically out of range reports a serious equation diagnostic. In both cases
+the step fails: it returns an error with no readings and leaves the simulated
+time and capacitor history unchanged.
+
+A resistor power-rating violation is distinct from a failed solve. When a step
+solves with finite readings that exceed a resistor's power rating, the core
+still returns the solved readings alongside a serious diagnostic at that
+resistor and commits the new time and capacitor voltages. Subsequent steps use
+that committed state and clear the overload diagnostic once dissipation drops
+within the rating.
+
+## Timed runs
+
+A desktop Timed run containing a capacitor creates one transient state at
+`t = 0` with 0 V across the capacitor and reuses it for the whole run. The
+first reading is published after the first integration step, not at zero. Each
+step uses the configured timestep, shortened when necessary so the final step
+ends exactly at the requested end time; the shortened duration is passed to the
+capacitor companion equation. `Save results from` controls only retained
+history, so steps before that time still update the capacitor state. A zero end
+time completes without a solved sample. A resistor rating violation publishes
+the solved reading and serious diagnostic and continues the run to completion,
+whereas a failed step stops the run as failed and reports its diagnostics and
+attempted time without replacing the last successful reading.
+
 ## Reference circuit
 
 Use a 1 kΩ resistor, a 10 µF capacitor, and a source that steps from 0 V to
@@ -65,6 +93,13 @@ The time constant is `RC = 10 ms`. One time constant after the step,
 the analytical capacitor voltage is `10 V × (1 − exp(−1)) ≈ 6.321 V`.
 The numerical result at 10 ms should approach that value as the fixed
 timestep decreases.
+
+For the desktop Timed path, the reference run uses a 1 ms timestep and a
+2.5 ms end time. It samples at 1, 2, and 2.5 ms with step durations of 1, 1,
+and 0.5 ms. The corresponding Backward Euler capacitor voltages are 0.909091 V,
+1.735537 V, and 2.129083 V. Setting `Save results from` to 1.5 ms retains only
+the 2 ms and 2.5 ms samples, while the final readings stay the same because
+the earlier steps are still integrated.
 
 With the source held at 10 V, a DC operating-point solve should report
 10 V across the capacitor and 0 A through it.

@@ -10,7 +10,7 @@ use crate::solver::{self, Solution};
 /// Fixed timestep for a transient run, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransientConfig {
-    pub timestep_seconds: f64,
+    timestep_seconds: f64,
 }
 
 impl TransientConfig {
@@ -19,6 +19,10 @@ impl TransientConfig {
             return Err("Timestep must be finite and greater than zero.".into());
         }
         Ok(Self { timestep_seconds })
+    }
+
+    pub fn timestep_seconds(self) -> f64 {
+        self.timestep_seconds
     }
 }
 
@@ -52,14 +56,15 @@ impl TransientState {
 
     /// Solves at current time plus one fixed timestep using Backward Euler.
     /// Pass the run circuit used to initialize this state and the run's fixed timestep.
-    /// Readings follow circuit component order. On error, the state is unchanged.
+    /// Readings follow circuit component order. A resistor power-rating violation
+    /// still returns `Ok(Solution)` with a serious diagnostic at that resistor and
+    /// commits the new time and capacitor state. A failed solve returns `Err` and
+    /// leaves the state unchanged.
     pub fn step_backward_euler(
         &mut self,
         circuit: &Circuit,
         config: TransientConfig,
     ) -> Result<Solution, Vec<Diagnostic>> {
-        let config = TransientConfig::new(config.timestep_seconds)
-            .map_err(|error| vec![Diagnostic::serious(None, error)])?;
         let next_time = self.time_seconds + config.timestep_seconds;
         if !next_time.is_finite() || next_time <= self.time_seconds {
             return Err(vec![Diagnostic::serious(
@@ -108,8 +113,6 @@ impl TransientState {
             .kind
             .check_value(capacitor.value)
             .map_err(|error| Diagnostic::serious(location, error))?;
-        let config = TransientConfig::new(config.timestep_seconds)
-            .map_err(|error| Diagnostic::serious(None, error))?;
         let conductance_siemens = capacitor.value / config.timestep_seconds;
         let history_current_amps = -conductance_siemens * previous_voltage;
         if conductance_siemens == 0.0

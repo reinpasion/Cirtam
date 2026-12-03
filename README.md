@@ -4,11 +4,12 @@ Cirtam is a circuit simulator built to expand gradually from fundamental circuit
 
 ## Limitations
 
-- Desktop Run supports linear DC operating-point analysis for resistors, independent DC voltage and current sources, ground, and ideal voltmeters and ammeters.
+- Desktop Timed runs solve linear DC operating points for DC-only circuits and use fixed-step Backward Euler when a circuit contains a capacitor or step voltage source. Live runs remain limited to DC operating points.
 - Solving is limited to 512 components and 2,048 wire segments.
-- Capacitors and step voltage sources can be placed, wired, edited, saved, and reopened in `.crtm` files. Desktop Run reports an unsupported-analysis diagnostic for these components.
-- The core can advance a transient run through repeated fixed Backward Euler steps with capacitors and step voltage sources. A new run starts at 0 seconds with 0 V capacitor history, and each successful step reuses the committed capacitor voltages and advances time by one timestep. Reference-circuit accuracy improves from 10 ms to 1 ms and 0.1 ms steps, and numerical failures leave the run state unchanged with a serious diagnostic.
-- Timed and Live runs sample DC operating points. The readings stay steady until an accepted Live source edit changes the operating point.
+- Capacitors and step voltage sources can be placed, wired, edited, saved, reopened, and simulated in Timed runs. Live runs report that transient analysis requires Timed mode, and DC-only requests (including `cirtam-inspect`) direct users to Timed mode in the desktop app.
+- A new Timed transient run starts at 0 seconds with 0 V capacitor history, and each successful step reuses the committed capacitor voltages and advances time by the actual step duration. Reference-circuit accuracy improves from 10 ms to 1 ms and 0.1 ms steps, and numerical failures leave the run state unchanged with a serious diagnostic.
+- Timed transient runs publish their first reading after the first integration step. `Save results from` controls retained history only; every step from zero is still integrated. The DC plot stays hidden during transient runs; transient voltage plotting (0.0.15), transient current plotting (0.0.16), and Live transient runs (0.0.17) are planned for later releases.
+- Live runs sample DC operating points. The readings stay steady until an accepted Live source edit changes the operating point.
 
 ## Set-up
 
@@ -95,10 +96,10 @@ The divider reports 5 V across the voltmeter and 5 mA through the ammeter.
 
 ## Use the editor
 
-Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space** to start sampling DC operating points on a background worker.
+Use **Open** to load a circuit from `examples/`. Select **Run** or press **Space** to start a run on a background worker. Timed runs use the DC operating-point path for DC-only circuits and fixed-step Backward Euler for circuits containing a capacitor or step voltage source. Live runs remain DC-only.
 
-- **Timed** samples from zero to the end time without pacing. **Save results from** controls plot retention. The final step is shorter when needed to sample exactly at the end time.
-- **Live** uses the same timestep with a target number of simulated seconds per real second. **As fast as possible** removes the pacing wait.
+- **Timed** integrates from zero to the end time without pacing. A DC-only circuit samples its operating point from zero; a transient circuit publishes its first reading after the first integration step. **Save results from** controls retained history only, not which steps are integrated. The final step is shorter when needed to sample exactly at the end time, and the core uses that actual duration.
+- **Live** uses the same timestep with a target number of simulated seconds per real second. **As fast as possible** removes the pacing wait. Use Timed mode for circuits containing capacitors or step voltage sources; Live reports that transient analysis requires Timed.
 - **Pause** waits for the current step to finish. **Run** resumes at the next step. **Stop** returns to the design and discards the run. Timed completion keeps the final reading and up to 1,024 recent retained samples available until Stop.
 - During Live, open the details for an independent DC source to queue a run-local value for the next step. A paused edit takes effect on Resume. The saved circuit keeps its original value.
 
@@ -126,6 +127,6 @@ Use **Wire** to route from an existing wire segment. While routing, the canvas h
 
 ## Version
 
-*0.0.12 — RC timestep accuracy and numerical-failure checks* compares all readings of the 1 kΩ, 10 µF reference circuit at 10 ms across 10 ms, 1 ms, and 0.1 ms timesteps. The coarse step reads 5 V and +5 mA, and the voltage error falls toward the continuous 6.321 V result as the timestep shrinks. Full-step checks also confirm that out-of-range capacitor terms and equation failures report serious diagnostics without advancing the run. Desktop Timed and Live runs continue to sample DC operating points.
+*0.0.13 — Timed transient runs* connects the existing Timed controls to the Backward Euler solver for circuits containing a capacitor or step voltage source. A 1 kΩ, 10 µF RC reference circuit with a 1 ms timestep and 2.5 ms end time samples at 1, 2, and 2.5 ms using 1, 1, and 0.5 ms steps; the final capacitor voltage is 2.129083 V. With **Save results from** at 1.5 ms, retained history starts at the 2 ms sample while the final reading matches the run that retained every sample. Zero end time completes without a sample, failed steps publish diagnostics and their attempted time, DC-only Timed runs keep the DC path, Live runs remain DC-only, DC-only diagnostics (including `cirtam-inspect`) point to Timed mode, and the DC plot stays hidden during transient runs until transient plotting arrives in 0.0.15–0.0.16.
 
 See the [version history](docs/version.md) for previous updates.

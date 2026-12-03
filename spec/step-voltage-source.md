@@ -65,9 +65,18 @@ no separate delay parameter in 0.0.7.
 
 ## Analysis availability
 
-Cirtam 0.0.12 supports step voltage sources in repeated core Backward Euler
-steps. Desktop Run samples DC operating points and reports an
-unsupported-analysis diagnostic for a circuit containing a step voltage source.
+Cirtam 0.0.13 runs step voltage sources in desktop Timed transient runs using
+the core Backward Euler solver. The run publishes its first reading after the
+first integration step and evaluates the waveform at the end of each step,
+including a shortened final step at the requested end time. `Save results from`
+controls retained history only; every step from zero is integrated. A zero end
+time completes without a solved sample.
+
+Live runs remain DC-only. Starting Live for a circuit containing a step voltage
+source reports that transient analysis requires Timed mode, and DC-only solves
+(including `cirtam-inspect`) report a serious diagnostic pointing to Timed mode
+in the desktop app. Transient plotting and Live transient runs remain scheduled
+for later releases.
 
 ## Capacitor reference case
 

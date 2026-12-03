@@ -1,4 +1,7 @@
 /target/
 /docs/*
+!/docs/AGENTS.md
 !/docs/architecture.md
+!/docs/roadmap.md
+!/docs/transient-benchmark.md
 !/docs/version.md

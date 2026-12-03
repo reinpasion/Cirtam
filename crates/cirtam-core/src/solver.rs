@@ -75,11 +75,12 @@ pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
         })?;
     let message = match kind {
         Kind::Capacitor => {
-            "Capacitor simulation is planned for a later release. Remove capacitors to run this circuit."
+            "Capacitors require transient analysis and cannot be solved in DC-only mode. \
+             Run this circuit in Timed mode in the desktop app."
         }
         Kind::StepVoltage => {
-            "Transient analysis is not available, so a step voltage source cannot be simulated. \
-             Remove step voltage sources to run this circuit."
+            "Step voltage sources require transient analysis and cannot be solved in DC-only mode. \
+             Run this circuit in Timed mode in the desktop app."
         }
         _ => unreachable!("only unsupported component kinds reach this match"),
     };

@@ -2,6 +2,7 @@ use cirtam_core::{
     circuit::{Circuit, Kind},
     diagnostics::Diagnostic,
     solver::{self, Solution},
+    transient::{TransientConfig, TransientState},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -23,6 +24,19 @@ const MAX_STEP: u64 = 1 << 48;
 pub enum Mode {
     Timed,
     Live,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Analysis {
+    Dc,
+    Transient,
+}
+
+fn transient_circuit(circuit: &Circuit) -> bool {
+    circuit
+        .components
+        .iter()
+        .any(|part| matches!(part.kind, Kind::Capacitor | Kind::StepVoltage))
 }
 
 pub struct Settings {
@@ -151,6 +165,7 @@ pub struct TraceSample {
 
 #[derive(Clone)]
 pub struct Snapshot {
+    pub analysis: Analysis,
     pub state: State,
     pub latest: Option<Sample>,
     pub history: VecDeque<TraceSample>,
@@ -162,6 +177,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
+            analysis: Analysis::Dc,
             state: State::Running,
             latest: None,
             history: VecDeque::new(),
@@ -210,22 +226,35 @@ pub struct Run {
 
 impl Run {
     pub fn start(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
-        if let Some(diagnostic) = solver::unsupported_component(&circuit) {
-            return Err(diagnostic.message);
+        let transient = transient_circuit(&circuit);
+        if transient && settings.mode == Mode::Live {
+            return Err(
+                "Transient analysis requires Timed mode. Use Timed to simulate capacitors and \
+                 step voltage sources."
+                    .into(),
+            );
         }
         let schedule = Schedule::new(settings)?;
+        let analysis = if transient {
+            Analysis::Transient
+        } else {
+            Analysis::Dc
+        };
         let component_kinds = circuit.components.iter().map(|part| part.kind).collect();
         let (commands, rx) = mpsc::channel();
         let mailbox = Arc::new(Mutex::new(None));
         let output = Arc::clone(&mailbox);
         thread::Builder::new()
-            .name("cirtam-dc-sampler".into())
-            .spawn(move || worker(circuit, schedule, rx, output))
-            .map_err(|error| format!("Could not start the DC sampler: {error}"))?;
+            .name("cirtam-sampler".into())
+            .spawn(move || worker(circuit, analysis, schedule, rx, output))
+            .map_err(|error| format!("Could not start the simulation worker: {error}"))?;
         Ok(Self {
             commands,
             mailbox,
-            snapshot: Snapshot::default(),
+            snapshot: Snapshot {
+                analysis,
+                ..Snapshot::default()
+            },
             mode: settings.mode,
             pause_pending: false,
             component_kinds,
@@ -307,7 +336,7 @@ struct Publisher {
 impl Publisher {
     fn publish(&mut self, snapshot: &Snapshot) {
         let update = snapshot.clone();
-        *self.mailbox.lock().expect("DC sampler mailbox") = Some(update);
+        *self.mailbox.lock().expect("simulation mailbox") = Some(update);
         self.last = Some(Instant::now());
         self.pending = false;
     }
@@ -359,19 +388,50 @@ impl Worker {
     }
 }
 
+enum Runner {
+    Dc {
+        circuit: Circuit,
+        cached: Option<(Arc<Circuit>, Arc<Solution>)>,
+    },
+    Transient {
+        circuit: Arc<Circuit>,
+        state: TransientState,
+    },
+}
+
 fn worker(
-    mut circuit: Circuit,
+    circuit: Circuit,
+    analysis: Analysis,
     schedule: Schedule,
     commands: Receiver<Command>,
     mailbox: Arc<Mutex<Option<Snapshot>>>,
 ) {
     let mut run = Worker {
-        snapshot: Snapshot::default(),
-        next: 0,
+        snapshot: Snapshot {
+            analysis,
+            ..Snapshot::default()
+        },
+        // Transient runs publish after the first integration step, not at t = 0.
+        next: match analysis {
+            Analysis::Dc => 0,
+            Analysis::Transient => 1,
+        },
         pace: None,
         edits: HashMap::new(),
     };
-    let mut cached = None::<(Arc<Circuit>, Arc<Solution>)>;
+    let mut runner = match analysis {
+        Analysis::Dc => Runner::Dc {
+            circuit,
+            cached: None,
+        },
+        Analysis::Transient => {
+            let state = TransientState::initial(&circuit);
+            Runner::Transient {
+                circuit: Arc::new(circuit),
+                state,
+            }
+        }
+    };
     let mut publisher = Publisher {
         mailbox,
         last: None,
@@ -396,6 +456,14 @@ fn worker(
                 return;
             }
             continue;
+        }
+
+        if matches!(runner, Runner::Transient { .. })
+            && schedule.end.is_some_and(|(last, _)| last == 0)
+        {
+            run.snapshot.state = State::Completed;
+            publisher.publish(&run.snapshot);
+            return;
         }
 
         if publisher.remaining().is_some_and(|wait| wait.is_zero()) {
@@ -430,42 +498,72 @@ fn worker(
                 continue;
             }
         }
-        for (index, value) in run.edits.drain() {
-            let part = &mut circuit.components[index];
-            if part.value != value {
-                part.value = value;
-                cached = None;
-            }
-        }
-        if cached.is_none() {
-            let started = Instant::now();
-            let result = solver::solve(&circuit);
-            run.snapshot.solve_duration = Some(started.elapsed());
-            match result {
-                Ok(mut solution) => {
-                    run.snapshot.diagnostics = Arc::new(std::mem::take(&mut solution.diagnostics));
-                    cached = Some((Arc::new(circuit.clone()), Arc::new(solution)));
+        let is_last = schedule.end.is_some_and(|(last, _)| last == run.next);
+        let (sample_circuit, sample_solution) = match &mut runner {
+            Runner::Dc { circuit, cached } => {
+                for (index, value) in run.edits.drain() {
+                    let part = &mut circuit.components[index];
+                    if part.value != value {
+                        part.value = value;
+                        *cached = None;
+                    }
                 }
-                Err(diagnostics) => {
-                    run.snapshot.state = State::Failed;
-                    run.snapshot.failed_time = Some(time);
-                    run.snapshot.diagnostics = Arc::new(diagnostics);
-                    publisher.publish(&run.snapshot);
-                    return;
+                if cached.is_none() {
+                    let started = Instant::now();
+                    let result = solver::solve(circuit);
+                    run.snapshot.solve_duration = Some(started.elapsed());
+                    match result {
+                        Ok(mut solution) => {
+                            run.snapshot.diagnostics =
+                                Arc::new(std::mem::take(&mut solution.diagnostics));
+                            *cached = Some((Arc::new(circuit.clone()), Arc::new(solution)));
+                        }
+                        Err(diagnostics) => {
+                            run.snapshot.state = State::Failed;
+                            run.snapshot.failed_time = Some(time);
+                            run.snapshot.diagnostics = Arc::new(diagnostics);
+                            publisher.publish(&run.snapshot);
+                            return;
+                        }
+                    }
+                }
+                let (circuit, solution) = cached.as_ref().expect("a successful DC solve");
+                (Arc::clone(circuit), Arc::clone(solution))
+            }
+            Runner::Transient { circuit, state } => {
+                run.edits.clear();
+                let timestep = time - state.time_seconds;
+                let started = Instant::now();
+                let result = TransientConfig::new(timestep)
+                    .map_err(|error| vec![Diagnostic::serious(None, error)])
+                    .and_then(|config| state.step_backward_euler(circuit, config));
+                run.snapshot.solve_duration = Some(started.elapsed());
+                match result {
+                    Ok(mut solution) => {
+                        run.snapshot.diagnostics =
+                            Arc::new(std::mem::take(&mut solution.diagnostics));
+                        (Arc::clone(circuit), Arc::new(solution))
+                    }
+                    Err(diagnostics) => {
+                        run.snapshot.state = State::Failed;
+                        run.snapshot.failed_time = Some(time);
+                        run.snapshot.diagnostics = Arc::new(diagnostics);
+                        publisher.publish(&run.snapshot);
+                        return;
+                    }
                 }
             }
-        }
-        let (circuit, solution) = cached.as_ref().expect("a successful DC solve");
+        };
         run.snapshot.record(
             Sample {
                 step: run.next,
                 time,
-                circuit: Arc::clone(circuit),
-                solution: Arc::clone(solution),
+                circuit: sample_circuit,
+                solution: sample_solution,
             },
             schedule.retain(time),
         );
-        if schedule.end.is_some_and(|(last, _)| last == run.next) {
+        if is_last {
             run.snapshot.state = State::Completed;
             publisher.publish(&run.snapshot);
             return;
@@ -528,6 +626,7 @@ mod tests {
             assert!((sample.time - expected).abs() < 1e-12);
             assert!(Arc::ptr_eq(&sample.solution, &latest.solution));
         }
+        assert_eq!(run.snapshot.analysis, Analysis::Dc);
         assert!(run.queue_source(0, 12.0).is_err());
     }
 
@@ -702,5 +801,376 @@ mod tests {
         assert_eq!(run.snapshot.failed_time, Some(60.0));
         assert_eq!(run.snapshot.latest.as_ref().unwrap().time, 0.0);
         assert!(!run.snapshot.diagnostics.is_empty());
+    }
+
+    fn rc_reference() -> Circuit {
+        use cirtam_core::circuit::{Component, Point, StepSettings, Wire};
+
+        let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
+        source.rotation = 1;
+        source.label = "V1".into();
+        source.value = 0.0;
+        source.step = Some(StepSettings {
+            final_volts: 10.0,
+            transition_seconds: 0.0,
+        });
+        let mut resistor = Component::new(Kind::Resistor, Point(-1, -2));
+        resistor.label = "R1".into();
+        resistor.value = 1000.0;
+        let mut capacitor = Component::new(Kind::Capacitor, Point(4, 0));
+        capacitor.rotation = 1;
+        capacitor.label = "C1".into();
+        capacitor.value = 10e-6;
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+        let mut circuit = Circuit {
+            connections: None,
+            components: vec![source, resistor, capacitor, ground],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-3, -2)),
+                Wire(Point(1, -2), Point(4, -2)),
+                Wire(Point(-6, 2), Point(-6, 4)),
+                Wire(Point(-6, 4), Point(4, 4)),
+                Wire(Point(4, 4), Point(4, 2)),
+            ],
+        };
+        circuit.make_connections_explicit();
+        circuit
+    }
+
+    fn rc_voltage(previous: f64, timestep: f64) -> f64 {
+        rc_voltage_with_source(previous, 10.0, timestep)
+    }
+
+    fn rc_voltage_with_source(previous: f64, source_volts: f64, timestep: f64) -> f64 {
+        let ratio = timestep / (1000.0 * 10e-6);
+        (previous + ratio * source_volts) / (1.0 + ratio)
+    }
+
+    #[test]
+    fn timed_transient_rc_samples_the_backward_euler_response() {
+        let settings = Settings {
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(rc_reference(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        let samples: Vec<_> = run.snapshot.history.iter().collect();
+        assert_eq!(
+            samples
+                .iter()
+                .map(|sample| (sample.step, sample.time))
+                .collect::<Vec<_>>(),
+            [(1, 1e-3), (2, 2e-3), (3, 2.5e-3)]
+        );
+
+        let mut expected = 0.0;
+        for (sample, timestep) in samples.iter().zip([1e-3, 1e-3, 0.5e-3]) {
+            expected = rc_voltage(expected, timestep);
+            let source = sample.solution.readings[0];
+            let resistor = sample.solution.readings[1];
+            let capacitor = sample.solution.readings[2];
+            assert_eq!(source.voltage, 10.0);
+            assert!((capacitor.voltage - expected).abs() < 1e-12);
+            assert!((resistor.voltage - (10.0 - expected)).abs() < 1e-12);
+        }
+
+        let latest = run.snapshot.latest.as_ref().unwrap();
+        assert_eq!(latest.step, 3);
+        assert_eq!(latest.time, 2.5e-3);
+        assert!((latest.solution.readings[2].voltage - 2.1290830381739472).abs() < 1e-12);
+        assert!(
+            (latest.solution.readings[2].current.unwrap() - 0.007870916961826052).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn timed_transient_shortened_final_step_matches_recurrence_and_ramp_endpoint() {
+        let mut circuit = rc_reference();
+        circuit.components[0]
+            .step
+            .as_mut()
+            .unwrap()
+            .transition_seconds = 1.0;
+        let settings = Settings {
+            timestep: 0.3,
+            end: 1.0,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        let samples: Vec<_> = run.snapshot.history.iter().collect();
+        assert_eq!(samples.len(), 4);
+        for (sample, (step, expected_time)) in
+            samples.iter().zip([(1, 0.3), (2, 0.6), (3, 0.9), (4, 1.0)])
+        {
+            assert_eq!(sample.step, step);
+            assert!(
+                (sample.time - expected_time).abs() < 1e-12,
+                "step {step}: {}",
+                sample.time
+            );
+        }
+        assert_eq!(samples[3].time, 1.0);
+
+        let mut expected_cap = 0.0;
+        let mut previous_time = 0.0;
+        for sample in &samples {
+            let dt = sample.time - previous_time;
+            let source_volts = 10.0 * sample.time;
+            expected_cap = rc_voltage_with_source(expected_cap, source_volts, dt);
+            previous_time = sample.time;
+
+            let source = sample.solution.readings[0];
+            let capacitor = sample.solution.readings[2];
+            assert!((source.voltage - source_volts).abs() < 1e-12);
+            assert!(
+                (capacitor.voltage - expected_cap).abs() < 1e-12,
+                "step {}: got {}, expected {}",
+                sample.step,
+                capacitor.voltage,
+                expected_cap
+            );
+        }
+
+        let latest = run.snapshot.latest.as_ref().unwrap();
+        assert_eq!((latest.step, latest.time), (4, 1.0));
+        assert_eq!(latest.solution.readings[0].voltage, 10.0);
+        let cap = latest.solution.readings[2];
+        assert!((cap.voltage - expected_cap).abs() < 1e-12);
+    }
+
+    #[test]
+    fn timed_transient_aligned_decimal_endpoint_agrees_across_core_source_and_sample() {
+        let mut circuit = rc_reference();
+        circuit.components[0]
+            .step
+            .as_mut()
+            .unwrap()
+            .transition_seconds = 1.0;
+        let settings = Settings {
+            timestep: 0.1,
+            end: 1.0,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let schedule = Schedule::new(&settings).unwrap();
+        assert_eq!(schedule.end, Some((10, 1.0)));
+
+        let mut state = TransientState::initial(&circuit);
+        let mut core_solution = None;
+        for step in 1..=10 {
+            let time = schedule.time(step);
+            let timestep = time - state.time_seconds;
+            let config = TransientConfig::new(timestep).unwrap();
+            core_solution = Some(state.step_backward_euler(&circuit, config).unwrap());
+            assert_eq!(state.time_seconds, time);
+        }
+        let core_solution = core_solution.unwrap();
+
+        let mut run = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+        assert_eq!(run.snapshot.history.len(), 10);
+        let latest = run.snapshot.latest.as_ref().unwrap();
+
+        assert_eq!(state.time_seconds, 1.0);
+        assert_eq!(latest.time, 1.0);
+        assert_eq!(state.time_seconds, latest.time);
+        assert_eq!(core_solution.readings[0].voltage, 10.0);
+        assert_eq!(latest.solution.readings[0].voltage, 10.0);
+        assert_eq!(
+            core_solution.readings[2].voltage,
+            latest.solution.readings[2].voltage
+        );
+    }
+
+    #[test]
+    fn transient_save_window_retains_later_samples_but_integrates_from_zero() {
+        let all = Settings {
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let later = Settings {
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from: 1.5e-3,
+            ..Settings::default()
+        };
+        let mut all_run = Run::start(rc_reference(), &all).unwrap();
+        let mut later_run = Run::start(rc_reference(), &later).unwrap();
+        await_snapshot(&mut all_run, |snapshot| snapshot.state == State::Completed);
+        await_snapshot(&mut later_run, |snapshot| {
+            snapshot.state == State::Completed
+        });
+
+        assert_eq!(
+            later_run
+                .snapshot
+                .history
+                .iter()
+                .map(|sample| (sample.step, sample.time))
+                .collect::<Vec<_>>(),
+            [(2, 2e-3), (3, 2.5e-3)]
+        );
+        let all = all_run.snapshot.latest.as_ref().unwrap();
+        let later = later_run.snapshot.latest.as_ref().unwrap();
+        assert_eq!((later.step, later.time), (3, 2.5e-3));
+        assert_eq!(later.solution.readings.len(), all.solution.readings.len());
+        for (later, all) in later.solution.readings.iter().zip(&all.solution.readings) {
+            assert_eq!(later.voltage, all.voltage);
+            assert_eq!(later.current, all.current);
+            assert_eq!(later.resistor_power, all.resistor_power);
+        }
+    }
+
+    #[test]
+    fn transient_zero_end_completes_without_inventing_a_sample() {
+        let settings = Settings {
+            timestep: 1e-3,
+            end: 0.0,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(rc_reference(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert!(run.snapshot.latest.is_none());
+        assert!(run.snapshot.history.is_empty());
+        assert!(run.snapshot.diagnostics.is_empty());
+        assert_eq!(run.snapshot.failed_time, None);
+    }
+
+    #[test]
+    fn failed_transient_step_publishes_its_diagnostics_and_attempted_time() {
+        let mut circuit = rc_reference();
+        circuit.components[2].value = f64::MAX;
+        let settings = Settings {
+            timestep: 1e-3,
+            end: 2e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Failed);
+
+        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(run.snapshot.failed_time, Some(1e-3));
+        assert!(run.snapshot.latest.is_none());
+        assert!(run.snapshot.history.is_empty());
+        assert!(run
+            .snapshot
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.message.contains("numeric range")));
+    }
+
+    #[test]
+    fn timed_transient_overloaded_resistor_publishes_and_continues_to_completion() {
+        use cirtam_core::diagnostics::{Location, Severity};
+
+        let mut circuit = rc_reference();
+        circuit.components[1].ratings.power_watts = Some(0.075);
+
+        let first_step = Settings {
+            timestep: 1e-3,
+            end: 1e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut overloaded = Run::start(circuit.clone(), &first_step).unwrap();
+        await_snapshot(&mut overloaded, |snapshot| {
+            snapshot.state == State::Completed
+        });
+        assert_eq!(overloaded.snapshot.analysis, Analysis::Transient);
+        assert_eq!(overloaded.snapshot.failed_time, None);
+        let first_latest = overloaded.snapshot.latest.as_ref().unwrap();
+        assert_eq!((first_latest.step, first_latest.time), (1, 1e-3));
+        let first_power = first_latest.solution.readings[1].resistor_power.unwrap();
+        assert!((first_power - 10.0 / 121.0).abs() < 1e-12);
+        assert!(first_power > 0.075);
+        assert!(
+            overloaded.snapshot.diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == Severity::Serious
+                    && diagnostic.location == Some(Location::Component(1))
+                    && diagnostic.message.contains("Transient dissipation")
+                    && diagnostic.message.contains("exceeds")
+            }),
+            "{:?}",
+            overloaded.snapshot.diagnostics
+        );
+
+        let two_steps = Settings {
+            timestep: 1e-3,
+            end: 2e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut continued = Run::start(circuit, &two_steps).unwrap();
+        await_snapshot(&mut continued, |snapshot| {
+            snapshot.state == State::Completed
+        });
+        assert_eq!(continued.snapshot.analysis, Analysis::Transient);
+        assert_eq!(continued.snapshot.failed_time, None);
+        assert_eq!(continued.snapshot.history.len(), 2);
+        assert!(
+            (continued.snapshot.history[0].solution.readings[1]
+                .resistor_power
+                .unwrap()
+                - 10.0 / 121.0)
+                .abs()
+                < 1e-12
+        );
+        let latest = continued.snapshot.latest.as_ref().unwrap();
+        assert_eq!((latest.step, latest.time), (2, 2e-3));
+        let second_power = latest.solution.readings[1].resistor_power.unwrap();
+        let expected_second_cap = rc_voltage(rc_voltage(0.0, 1e-3), 1e-3);
+        assert!((latest.solution.readings[2].voltage - expected_second_cap).abs() < 1e-12);
+        assert!((second_power - 1000.0 / 14641.0).abs() < 1e-12);
+        assert!(second_power < 0.075);
+        assert!(
+            continued.snapshot.diagnostics.is_empty(),
+            "{:?}",
+            continued.snapshot.diagnostics
+        );
+    }
+
+    #[test]
+    fn live_transient_circuits_ask_the_user_to_use_timed_mode() {
+        let live = Settings {
+            mode: Mode::Live,
+            timestep: 1e-3,
+            ..Settings::default()
+        };
+        let error = Run::start(rc_reference(), &live).err().unwrap();
+        assert!(error.contains("Timed mode"), "{error}");
+        assert!(error.contains("capacitors"), "{error}");
+        assert!(error.contains("step voltage sources"), "{error}");
+
+        let mut cap_only = divider();
+        cap_only.components[1].kind = Kind::Capacitor;
+        cap_only.components[1].value = 10e-6;
+        cap_only.components[1].ratings = Default::default();
+        cap_only.components[1].actual_ohms = None;
+        let cap_error = Run::start(cap_only, &live).err().unwrap();
+        assert!(cap_error.contains("Timed mode"), "{cap_error}");
+        assert!(cap_error.contains("capacitors"), "{cap_error}");
+
+        let mut step_only = divider();
+        step_only.components[0].kind = Kind::StepVoltage;
+        step_only.components[0].value = 0.0;
+        step_only.components[0].step = Some(Default::default());
+        let step_error = Run::start(step_only, &live).err().unwrap();
+        assert!(step_error.contains("Timed mode"), "{step_error}");
+        assert!(step_error.contains("step voltage sources"), "{step_error}");
     }
 }
