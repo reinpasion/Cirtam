@@ -32,3 +32,4 @@ The initial foundation is a graphical editor, linear DC operating-point analysis
 - Report what changed, why, where it lives, and what you verified. Describe limitations, unavailable checks, and the cause of failures when known. Explain non-obvious Rust, architectural, and electrical choices in plain language.
 - Track each accepted audit finding separately in the issue tracker when one exists, or in a feature spec, with reproduction steps and expected behavior. Close it after the reproduction and relevant regression checks pass. Record outstanding limitations and follow-up work in the existing tracker when available.
 - Update documentation when its corresponding behavior changes. Mark future ideas as proposals.
+- Edit only the Version, Project folder explanation, and Limitations sections of [README.md](../README.md). Record individual features, fixes, and updates in the [version history](version.md).
