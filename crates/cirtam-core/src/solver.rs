@@ -97,9 +97,16 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
     solve_linear(circuit, None)
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct TransientStep<'a> {
+    pub state: &'a TransientState,
+    pub config: TransientConfig,
+    pub evaluation_time: f64,
+}
+
 pub(crate) fn solve_linear(
     circuit: &Circuit,
-    transient: Option<(&TransientState, TransientConfig, f64)>,
+    transient: Option<TransientStep<'_>>,
 ) -> Result<Solution, Vec<Diagnostic>> {
     circuit
         .validate_geometry()
@@ -257,15 +264,18 @@ pub(crate) fn solve_linear(
         match c.kind {
             Kind::Resistor | Kind::Capacitor => {
                 let (conductance, history_current) = if c.kind == Kind::Capacitor {
-                    let (state, config, _) =
-                        transient.expect("capacitors require transient analysis");
-                    let terms = match state.backward_euler_capacitor(circuit, config, index) {
-                        Ok(terms) => terms,
-                        Err(error) => {
-                            diagnostics.push(error);
-                            return Err(diagnostics);
-                        }
-                    };
+                    let step = transient.expect("capacitors require transient analysis");
+                    let terms =
+                        match step
+                            .state
+                            .backward_euler_capacitor(circuit, step.config, index)
+                        {
+                            Ok(terms) => terms,
+                            Err(error) => {
+                                diagnostics.push(error);
+                                return Err(diagnostics);
+                            }
+                        };
                     capacitor_terms.push(terms);
                     (terms.conductance_siemens, terms.history_current_amps)
                 } else {
@@ -307,7 +317,7 @@ pub(crate) fn solve_linear(
                         c.step.expect("step settings were validated"),
                         transient
                             .expect("step sources require transient analysis")
-                            .2,
+                            .evaluation_time,
                     ),
                     Kind::Voltage => c.value,
                     _ => 0.0,
@@ -431,6 +441,9 @@ fn eliminate(mut matrix: Vec<Vec<f64>>) -> Result<Vec<f64>, String> {
         let pivot_row = &finished[col];
         for row in remaining {
             let factor = row[col] / divisor;
+            if factor == 0.0 {
+                continue;
+            }
             for j in col..=size {
                 row[j] -= factor * pivot_row[j];
             }

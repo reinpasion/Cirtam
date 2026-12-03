@@ -33,6 +33,8 @@ impl TransientConfig {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransientState {
     pub time_seconds: f64,
+    last_step_time: f64,
+    time_roundoff: f64,
     capacitor_voltages: Vec<Option<f64>>,
 }
 
@@ -40,6 +42,8 @@ impl TransientState {
     pub fn initial(circuit: &Circuit) -> Self {
         Self {
             time_seconds: 0.0,
+            last_step_time: 0.0,
+            time_roundoff: 0.0,
             capacitor_voltages: circuit
                 .components
                 .iter()
@@ -65,7 +69,13 @@ impl TransientState {
         circuit: &Circuit,
         config: TransientConfig,
     ) -> Result<Solution, Vec<Diagnostic>> {
-        let next_time = self.time_seconds + config.timestep_seconds;
+        // Compensate repeated additions, unless the caller reset the public clock.
+        let clock_increment = if self.time_seconds == self.last_step_time {
+            config.timestep_seconds - self.time_roundoff
+        } else {
+            config.timestep_seconds
+        };
+        let next_time = self.time_seconds + clock_increment;
         if !next_time.is_finite() || next_time <= self.time_seconds {
             return Err(vec![Diagnostic::serious(
                 None,
@@ -73,7 +83,12 @@ impl TransientState {
             )]);
         }
 
-        let solution = solver::solve_linear(circuit, Some((self, config, next_time)))?;
+        let step = solver::TransientStep {
+            state: self,
+            config,
+            evaluation_time: next_time,
+        };
+        let solution = solver::solve_linear(circuit, Some(step))?;
         let mut next_state = self.clone();
         for (index, (component, reading)) in circuit
             .components
@@ -88,6 +103,8 @@ impl TransientState {
             }
         }
         next_state.time_seconds = next_time;
+        next_state.last_step_time = next_time;
+        next_state.time_roundoff = (next_time - self.time_seconds) - clock_increment;
         *self = next_state;
         Ok(solution)
     }

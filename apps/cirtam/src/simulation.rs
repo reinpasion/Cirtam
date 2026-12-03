@@ -889,106 +889,52 @@ mod tests {
     }
 
     #[test]
-    fn timed_transient_shortened_final_step_matches_recurrence_and_ramp_endpoint() {
-        let mut circuit = rc_reference();
-        circuit.components[0]
-            .step
-            .as_mut()
-            .unwrap()
-            .transition_seconds = 1.0;
-        let settings = Settings {
-            timestep: 0.3,
-            end: 1.0,
-            save_from: 0.0,
-            ..Settings::default()
-        };
-        let mut run = Run::start(circuit, &settings).unwrap();
-        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+    fn timed_rc_samples_match_the_schedule_source_and_capacitor_recurrence() {
+        for (timestep, transition, steps) in [(0.3, 1.0, 4), (0.1, 1.0, 10), (0.1, 0.5, 10)] {
+            let mut circuit = rc_reference();
+            circuit.components[0]
+                .step
+                .as_mut()
+                .unwrap()
+                .transition_seconds = transition;
+            let settings = Settings {
+                timestep,
+                end: 1.0,
+                save_from: 0.0,
+                ..Settings::default()
+            };
+            let mut state = TransientState::initial(&circuit);
+            let mut run = Run::start(circuit.clone(), &settings).unwrap();
+            await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
-        assert_eq!(run.snapshot.analysis, Analysis::Transient);
-        let samples: Vec<_> = run.snapshot.history.iter().collect();
-        assert_eq!(samples.len(), 4);
-        for (sample, (step, expected_time)) in
-            samples.iter().zip([(1, 0.3), (2, 0.6), (3, 0.9), (4, 1.0)])
-        {
-            assert_eq!(sample.step, step);
-            assert!(
-                (sample.time - expected_time).abs() < 1e-12,
-                "step {step}: {}",
-                sample.time
-            );
+            assert_eq!(run.snapshot.analysis, Analysis::Transient);
+            assert_eq!(run.snapshot.history.len(), steps);
+            let mut previous_time = 0.0;
+            let mut expected_cap = 0.0;
+            for (index, sample) in run.snapshot.history.iter().enumerate() {
+                let step = index + 1;
+                let time = (step as f64 * timestep).min(1.0);
+                let source = 10.0 * (time / transition).min(1.0);
+                expected_cap = rc_voltage_with_source(expected_cap, source, time - previous_time);
+                assert_eq!((sample.step, sample.time), (step as u64, time));
+                let config = TransientConfig::new(time - state.time_seconds).unwrap();
+                let direct = state.step_backward_euler(&circuit, config).unwrap();
+                assert_eq!(state.time_seconds, sample.time);
+                let readings = &sample.solution.readings;
+                assert_eq!(direct.readings[0].voltage, readings[0].voltage);
+                assert_eq!(direct.readings[2].voltage, readings[2].voltage);
+                if time >= transition {
+                    assert_eq!(readings[0].voltage, 10.0);
+                } else {
+                    assert!((readings[0].voltage - source).abs() < 1e-12);
+                }
+                assert!((readings[2].voltage - expected_cap).abs() < 1e-12);
+                previous_time = time;
+            }
+            let latest = run.snapshot.latest.as_ref().unwrap();
+            assert_eq!((latest.step, latest.time), (steps as u64, 1.0));
+            assert!((latest.solution.readings[2].voltage - expected_cap).abs() < 1e-12);
         }
-        assert_eq!(samples[3].time, 1.0);
-
-        let mut expected_cap = 0.0;
-        let mut previous_time = 0.0;
-        for sample in &samples {
-            let dt = sample.time - previous_time;
-            let source_volts = 10.0 * sample.time;
-            expected_cap = rc_voltage_with_source(expected_cap, source_volts, dt);
-            previous_time = sample.time;
-
-            let source = sample.solution.readings[0];
-            let capacitor = sample.solution.readings[2];
-            assert!((source.voltage - source_volts).abs() < 1e-12);
-            assert!(
-                (capacitor.voltage - expected_cap).abs() < 1e-12,
-                "step {}: got {}, expected {}",
-                sample.step,
-                capacitor.voltage,
-                expected_cap
-            );
-        }
-
-        let latest = run.snapshot.latest.as_ref().unwrap();
-        assert_eq!((latest.step, latest.time), (4, 1.0));
-        assert_eq!(latest.solution.readings[0].voltage, 10.0);
-        let cap = latest.solution.readings[2];
-        assert!((cap.voltage - expected_cap).abs() < 1e-12);
-    }
-
-    #[test]
-    fn timed_transient_aligned_decimal_endpoint_agrees_across_core_source_and_sample() {
-        let mut circuit = rc_reference();
-        circuit.components[0]
-            .step
-            .as_mut()
-            .unwrap()
-            .transition_seconds = 1.0;
-        let settings = Settings {
-            timestep: 0.1,
-            end: 1.0,
-            save_from: 0.0,
-            ..Settings::default()
-        };
-        let schedule = Schedule::new(&settings).unwrap();
-        assert_eq!(schedule.end, Some((10, 1.0)));
-
-        let mut state = TransientState::initial(&circuit);
-        let mut core_solution = None;
-        for step in 1..=10 {
-            let time = schedule.time(step);
-            let timestep = time - state.time_seconds;
-            let config = TransientConfig::new(timestep).unwrap();
-            core_solution = Some(state.step_backward_euler(&circuit, config).unwrap());
-            assert_eq!(state.time_seconds, time);
-        }
-        let core_solution = core_solution.unwrap();
-
-        let mut run = Run::start(circuit, &settings).unwrap();
-        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
-        assert_eq!(run.snapshot.history.len(), 10);
-        let latest = run.snapshot.latest.as_ref().unwrap();
-
-        assert_eq!(state.time_seconds, 1.0);
-        assert_eq!(latest.time, 1.0);
-        assert_eq!(state.time_seconds, latest.time);
-        assert_eq!(core_solution.readings[0].voltage, 10.0);
-        assert_eq!(latest.solution.readings[0].voltage, 10.0);
-        assert_eq!(
-            core_solution.readings[2].voltage,
-            latest.solution.readings[2].voltage
-        );
     }
 
     #[test]

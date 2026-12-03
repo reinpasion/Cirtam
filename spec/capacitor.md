@@ -103,3 +103,23 @@ the earlier steps are still integrated.
 
 With the source held at 10 V, a DC operating-point solve should report
 10 V across the capacitor and 0 A through it.
+
+## Audit of decimal step boundaries
+
+Ten direct 0.1 s steps on the series RC circuit with a 0-to-10 V, 1 s ramp
+must reach the endpoint at 1 s. In v0.0.13, accumulated rounding left the
+source at 9.999999999999998 V. The core now carries clock roundoff between
+successful steps. The regression checks the source and capacitor on each
+step and the exact final time and source voltage. Timed worker coverage also
+checks 0.3 s steps with a shortened last step and a ramp ending on an interior
+0.5 s boundary of the 0.1 s schedule.
+
+## Proposed public API cleanup
+
+In a separate compatibility review, consider making companion evaluation
+crate-visible and the capacitor voltage commit private. Keep signed companion
+terms, overflow and underflow, invalid indices, nonfinite writes, and isolated
+history mutation as module unit tests. Integration tests should charge or
+discharge through `step_backward_euler` and check readings, committed history,
+overload recovery, and numerical rollback. Check external consumers before
+narrowing either public method.

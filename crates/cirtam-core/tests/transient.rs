@@ -176,6 +176,31 @@ fn first_rc_step_solves_and_commits_the_capacitor_reading() {
 }
 
 #[test]
+fn fixed_decimal_core_steps_reach_the_ramp_endpoint() {
+    let circuit = series_rc(1.0);
+    let dt = TransientConfig::new(0.1).unwrap();
+    let mut state = TransientState::initial(&circuit);
+    let mut expected_cap = 0.0;
+    for step in 1..=10 {
+        let solution = state.step_backward_euler(&circuit, dt).unwrap();
+        let expected_source = f64::from(step);
+        expected_cap = (expected_cap + 10.0 * expected_source) / 11.0;
+        assert!((state.time_seconds - f64::from(step) * 0.1).abs() < 1e-15);
+        assert!((solution.readings[0].voltage - expected_source).abs() < 1e-12);
+        assert!((solution.readings[1].voltage - expected_cap).abs() < 1e-12);
+        if step == 10 {
+            assert_eq!(solution.readings[0].voltage, 10.0);
+            assert_eq!(state.time_seconds, 1.0);
+        }
+    }
+    // A caller can reposition the public clock without inheriting its old roundoff.
+    state.time_seconds = 0.0;
+    let restarted = state.step_backward_euler(&circuit, dt).unwrap();
+    assert_eq!(state.time_seconds, 0.1);
+    assert_eq!(restarted.readings[0].voltage, 1.0);
+}
+
+#[test]
 fn first_step_samples_the_ramp_at_the_end_of_the_timestep() {
     for (initial, final_volts, expected) in [(0.0, 10.0, 5.0), (-f64::MAX, f64::MAX, 0.0)] {
         let mut circuit = series_rc(2e-3);

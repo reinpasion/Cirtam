@@ -139,6 +139,36 @@ fn older_documents_keep_working_and_malformed_step_settings_load_for_repair() {
 }
 
 #[test]
+fn inspector_directs_step_voltage_sources_to_desktop_timed_mode() {
+    let path =
+        std::env::temp_dir().join(format!("cirtam-inspect-step-{}.crtm", std::process::id()));
+    std::fs::write(&path, persistence::encode(&step_circuit()).unwrap()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cirtam-inspect"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["dc_readings"], Value::Null);
+    let diagnostic = &report["diagnostics"][0];
+    assert_eq!(diagnostic["severity"], "serious");
+    assert_eq!(
+        diagnostic["location"],
+        json!({"kind": "component", "index": 0})
+    );
+    let message = diagnostic["message"].as_str().unwrap();
+    assert!(
+        message.contains("Timed mode") && message.contains("desktop app"),
+        "{message}"
+    );
+}
+
+#[test]
 fn step_voltage_sources_explain_timed_transient_analysis_while_dc_sources_still_run() {
     let circuit = step_circuit();
     let diagnostics = solver::solve(&circuit).unwrap_err();

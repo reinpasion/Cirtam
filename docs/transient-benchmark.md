@@ -76,6 +76,24 @@ with the same fixtures and verify readings and numeric diagnostics before
 considering broader changes to the solver. Section 5 leaves the solver and the
 v0.0.13 release unchanged.
 
+## Audit follow-up on the zero multiplier
+
+Two release builds used the locked dependencies and the harness above. The
+baseline used commit `2d24877`. The candidate added only an exact-zero check
+before the elimination row update. Runs used baseline, candidate, candidate,
+baseline order. Each table entry is the median of seven trials in µs/step.
+
+| Stages | Baseline 1 | Candidate 1 | Candidate 2 | Baseline 2 |
+|---:|---:|---:|---:|---:|
+| 4 | 9.719 | 7.332 | 13.678 | 8.217 |
+| 64 | 315.329 | 123.171 | 170.596 | 336.460 |
+| 255 | 12,228.459 | 1,024.025 | 1,277.603 | 11,697.026 |
+
+Both candidate runs improved the medium and largest ladders. The small
+ladder showed no consistent difference. The working tree keeps the shortcut.
+The fixture checks and workspace tests cover finite readings, overload
+diagnostics, and failed solves. Topology caching remains deferred.
+
 ## Desktop test verification
 
 The three assertions below failed when the saved Dynamic Search preference was

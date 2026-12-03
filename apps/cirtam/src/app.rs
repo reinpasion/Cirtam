@@ -3536,10 +3536,11 @@ mod interaction_tests {
             matches!(run.snapshot.state, State::Completed | State::Failed)
         });
         assert_eq!(editor.circuit, edited);
-        assert_eq!(
-            editor.active_run().unwrap().snapshot.analysis,
-            Analysis::Transient
-        );
+        let snapshot = &editor.active_run().unwrap().snapshot;
+        assert_eq!(snapshot.analysis, Analysis::Transient);
+        assert_eq!(snapshot.state, State::Completed);
+        let reading = snapshot.latest.as_ref().unwrap().solution.readings[index];
+        assert!(reading.voltage.abs() < 1e-12);
         let diagnostic = solver::solve(&edited).unwrap_err().remove(0);
         assert_eq!(diagnostic.severity, Severity::Serious);
         assert_eq!(diagnostic.location, Some(Location::Component(index)));
