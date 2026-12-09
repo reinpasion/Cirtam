@@ -1,4 +1,4 @@
-# Section 5 — Transient solver performance in v0.0.13
+# Transient solver performance in v0.0.13
 
 Measured on December 3, 2026, on an Intel Core i5-1135G7 at 2.40 GHz
 (8 logical processors), Windows x64 build 26300, with Rust 1.100.0
@@ -73,8 +73,8 @@ For the largest ladder, the smallest candidate to test is skipping an eliminatio
 row update when its multiplier is exactly zero. The ladder matrix starts mostly
 zero, and the current dense loop updates each remaining row. Measure this change
 with the same fixtures and verify readings and numeric diagnostics before
-considering broader changes to the solver. Section 5 leaves the solver and the
-v0.0.13 release unchanged.
+considering broader changes to the solver. This initial measurement left the
+solver and the v0.0.13 release unchanged.
 
 ## Audit follow-up on the zero multiplier
 
@@ -92,9 +92,17 @@ baseline order. Each table entry is the median of seven trials in µs/step.
 Both candidate runs improved the medium and largest ladders. The small
 ladder showed no consistent difference. The working tree keeps the shortcut.
 The fixture checks and workspace tests cover finite readings, overload
-diagnostics, and failed solves. Topology caching remains deferred.
+diagnostics, and failed solves. Topology caching remains deferred for single-pass linear ladders. However,
+separating validation, topology, and symbolic matrix structure from numeric
+stamping becomes much higher leverage once multi-point AC sweeps (`0.0.35`) and
+multi-iteration nonlinear Newton-Raphson solves (`0.0.36`) multiply per-solve
+setup overhead; that split is scheduled at `0.0.32` in the
+[roadmap](roadmap.md).
 
-## Desktop test verification
+## Desktop test verification (v0.0.13)
+
+*Note: This section records a separate desktop test-isolation fix verified
+during the same v0.0.13 check, unrelated to transient solver performance.*
 
 The three assertions below failed when the saved Dynamic Search preference was
 off. Each failed in isolation and in the serial desktop suite. The same failures

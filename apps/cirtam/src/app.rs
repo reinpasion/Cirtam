@@ -1296,10 +1296,8 @@ impl Editor {
         let workspace = panel.response.rect;
         let canvas = panel.inner;
         if let Simulation::Active(run) = &self.simulation {
-            if run.snapshot.analysis == Analysis::Dc {
-                self.trace
-                    .show(ctx, workspace, &self.circuit, &run.snapshot);
-            }
+            self.trace
+                .show(ctx, workspace, &self.circuit, &run.snapshot);
         }
         self.diagnostics_window(ctx, workspace);
         self.details_window(ctx);
@@ -3679,7 +3677,7 @@ mod interaction_tests {
     }
 
     #[test]
-    fn transient_run_hides_dc_plot_while_keeping_readings_labels_diagnostics_and_history() {
+    fn transient_run_shows_transient_plot_while_keeping_readings_labels_diagnostics_and_history() {
         use cirtam_core::circuit::{StepSettings, Wire};
 
         let ctx = egui::Context::default();
@@ -3743,9 +3741,19 @@ mod interaction_tests {
         };
 
         assert!(
-            !shows_text(&transient_output, "DC operating-point samples"),
-            "transient run must hide the DC plot"
+            shows_text(&transient_output, "Transient samples"),
+            "transient run must show the transient plot"
         );
+        assert!(
+            !shows_text(&transient_output, "DC operating-point samples"),
+            "transient run must not show the DC plot"
+        );
+        assert!(shows_text(&transient_output, "Voltage"));
+        assert!(shows_text(&transient_output, "Current"));
+        assert!(shows_text(
+            &transient_output,
+            "Retained steps 5–10 (6 samples)"
+        ));
         assert!(has_substring(&transient_output, "Last transient "));
         assert!(shows_text(&transient_output, "Transient power"));
         assert!(shows_text(&transient_output, "Reading at 0.010000000 s"));

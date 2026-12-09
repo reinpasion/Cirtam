@@ -2,6 +2,14 @@
 
 Completed updates are listed newest first.
 
+## 0.0.15 — Transient trace plotting and bounded Timed history
+
+- Timed transient runs now show a **Transient samples** window plotting one selected voltage or current trace. DC runs keep the **DC operating-point samples** window and its stair-step rendering. Transient samples use direct point-to-point segments and only retained solved readings; no zero-time sample is synthesized. A single sample renders as a dot, and an empty selection explains that no retained samples exist.
+- Time-axis labels use adaptive SI prefixes such as `1 ms`, `2.5 ms`, and `100 ns`, with a higher-precision fallback when a narrow offset window would otherwise show identical start and end labels.
+- Timed history now retains up to 4,096 samples from the save window. When more are produced, the worker keeps every other sample, doubles the stride, and always keeps the final step. The plot reports retained step range plus plotted and total counts when thinning occurs. Live history still keeps the latest 1,024 samples.
+- The worker publishes latest snapshot metadata with incremental history appends, replacing the full history only when thinning compacts it. Refreshes no longer clone the full history, multiple publishes before a poll keep every sample, and completed, failed, and paused runs flush pending samples.
+- Verified a 10,000-step Timed run against the thinning and retention limits, burst mailbox delivery with and without compaction, Live rolling history, save-window edges, and a failure after retained samples. The reference 1 kΩ, 10 µF Timed run plots only its retained samples for both open and late save windows. The `.crtm` format is unchanged.
+
 ## 0.0.14 — Timed transient save-window verification
 
 - Verified that a fresh Timed run starts at zero with 0 V across the capacitor. The 1 kΩ, 10 µF reference circuit first publishes a reading at 1 ms and reaches 2.129083 V at 2.5 ms.

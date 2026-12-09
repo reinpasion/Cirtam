@@ -5,8 +5,9 @@ capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
 their capacitance, position, rotation, terminals, and wiring; the
 [save format](save-formats.md) documents the representation. Cirtam 0.0.13
 uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
-capacitor. Transient plotting and Live transient runs remain scheduled in the
-[roadmap](../docs/roadmap.md).
+capacitor. Cirtam 0.0.15 plots retained Timed transient samples, while
+trace-selection improvements (0.0.16) and Live transient runs (0.0.17) remain
+scheduled in the [roadmap](../docs/roadmap.md).
 
 ## Capacitance entry
 
@@ -29,6 +30,11 @@ terminal voltages are known, report their difference using the convention above.
 If opening the capacitor branch leaves a node voltage undetermined,
 report a floating-node diagnostic for the affected node.
 
+> Implementation status (0.0.15): DC-only solves (`solver::solve`, Live mode,
+> and `cirtam-inspect`) currently reject circuits containing capacitors and
+> direct users to Timed mode. Enabling capacitor DC operating-point solving
+> alongside explicit DC vs. Transient mode selection is scheduled for `0.0.25`.
+
 ## First transient case
 
 Connect a voltage source, resistor, and capacitor in series. Connect the source
@@ -38,9 +44,21 @@ capacitor terminal 2 to the grounded source negative terminal. The
 10 V at time zero with a zero transition time. Start the capacitor with 0 V
 across its terminals and advance using fixed-step Backward Euler.
 
-Gear 2 and trapezoidal integration are planned successors. Validate each
-separately against reference circuits before switching from Backward Euler.
-General transient initialization and user-defined starting voltages are deferred.
+Trapezoidal (`0.0.29`) and Gear 2 (`0.0.30`) integration are planned successors
+before RLC damping validation (`0.0.31`), because Backward Euler introduces
+artificial numerical damping on oscillatory circuits. Validate each separately
+against reference circuits before switching from Backward Euler. Note that
+supporting Trapezoidal and Gear 2 requires extending run-local transient state
+beyond a single prior voltage (prior current/derivative or multi-step history
+and previous step durations).
+
+General transient initialization (“Start at zero” vs. “Start from DC operating
+point”) is scheduled for `0.0.26` so existing zero-start circuits keep their
+electrical meaning while DC-biased circuits can start in steady state;
+user-defined per-capacitor starting voltages remain deferred. Connecting an
+ideal voltage source directly across an ideal capacitor on a `0 s` step yields
+a timestep-dependent Backward Euler impulse (`C × ΔV / dt`) rather than a
+topology diagnostic; explicit warning coverage is scheduled for `0.0.27`.
 
 ## Backward Euler companion
 
@@ -81,6 +99,13 @@ time completes without a solved sample. A resistor rating violation publishes
 the solved reading and serious diagnostic and continues the run to completion,
 whereas a failed step stops the run as failed and reports its diagnostics and
 attempted time without replacing the last successful reading.
+
+Since 0.0.15, the app plots one selected transient trace using direct
+sample-to-sample segments over retained samples only (no synthesized zero-time
+point). Timed history retains up to 4,096 samples; when more are produced, the
+worker keeps every other sample, doubles the stride, and always keeps the final
+step, and the plot reports retained and total counts. The reference run plots
+only its retained samples for both open and late save windows.
 
 ## Reference circuit
 

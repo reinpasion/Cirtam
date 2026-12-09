@@ -40,8 +40,7 @@ file boundary, require finite values and a nonnegative transition time.
   Zero is valid and describes an ideal instantaneous step. Negative, infinite,
   and non-numeric values are invalid.
 - Reject values that overflow to infinity during conversion.
-- Apply the same rules at input and file boundaries when editing and
-  persistence arrive in 0.0.7.
+- The same rules apply at both editor input and `.crtm` file boundaries.
 
 ## Waveform
 
@@ -60,8 +59,8 @@ be the transition time. The source voltage is:
 Thus the source holds the initial voltage before the transition, changes
 linearly during it, and holds the final voltage at and after its end. A zero
 transition time is a right-continuous ideal step: the value at exactly `t = 0`
-is the final voltage. All step sources share the same analysis origin; there is
-no separate delay parameter in 0.0.7.
+is the final voltage. All step sources share the same analysis origin; there is no separate delay
+parameter in the current model.
 
 ## Analysis availability
 
@@ -75,8 +74,10 @@ time completes without a solved sample.
 Live runs remain DC-only. Starting Live for a circuit containing a step voltage
 source reports that transient analysis requires Timed mode, and DC-only solves
 (including `cirtam-inspect`) report a serious diagnostic pointing to Timed mode
-in the desktop app. Transient plotting and Live transient runs remain scheduled
-for later releases.
+in the desktop app. Since 0.0.15, Timed transient runs plot retained samples
+with direct sample-to-sample segments, and Timed history thins to at most
+4,096 samples while keeping the final step. Live transient runs remain
+scheduled for a later release.
 
 ## Capacitor reference case
 
@@ -102,5 +103,7 @@ one time constant after the step is approximately `6.321 V`.
 
 A nonzero source transition time changes how quickly the source reaches its
 final level. It does not change or replace the capacitor's own starting voltage.
-General transient initialization and user-defined capacitor starting voltages
-remain deferred as described in the [capacitor specification](capacitor.md).
+Explicit transient initialization (“Start at zero” vs. “Start from DC operating
+point”) is scheduled for `0.0.26` in the [roadmap](../docs/roadmap.md), and
+user-defined capacitor starting voltages remain deferred as described in the
+[capacitor specification](capacitor.md).

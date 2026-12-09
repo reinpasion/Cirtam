@@ -1,5 +1,9 @@
 # Editor History
 
+The desktop editor retains at most 100 circuit snapshots in each undo and redo
+stack. Committing a new edit at capacity discards the oldest undo snapshot and
+clears the redo stack.
+
 ## Audit finding — editor snapshots accumulate without a limit
 
 **Status** Closed. The focused editor regression and `cargo test --locked` passed.

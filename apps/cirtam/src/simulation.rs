@@ -17,6 +17,7 @@ use std::{
 pub const REFRESH: Duration = Duration::from_millis(33);
 const MAX_PACING_WAIT_SECONDS: f64 = 3600.0;
 const HISTORY_LIMIT: usize = 1024;
+const TIMED_HISTORY_LIMIT: usize = 4096;
 // Keep adjacent step indices distinguishable when converted to f64.
 const MAX_STEP: u64 = 1 << 48;
 
@@ -172,6 +173,8 @@ pub struct Snapshot {
     pub diagnostics: Arc<Vec<Diagnostic>>,
     pub solve_duration: Option<Duration>,
     pub failed_time: Option<f64>,
+    pub retained_count: u64,
+    stride: u64,
 }
 
 impl Default for Snapshot {
@@ -184,23 +187,68 @@ impl Default for Snapshot {
             diagnostics: Arc::default(),
             solve_duration: None,
             failed_time: None,
+            retained_count: 0,
+            stride: 1,
         }
     }
 }
 
+#[derive(Default)]
+struct RecordOutcome {
+    appended: Option<TraceSample>,
+    evicted: bool,
+    compacted: bool,
+    live: bool,
+}
+
 impl Snapshot {
-    fn record(&mut self, sample: Sample, retain: bool) {
+    fn record(
+        &mut self,
+        sample: Sample,
+        retain: bool,
+        timed: bool,
+        is_last: bool,
+    ) -> RecordOutcome {
+        let mut outcome = RecordOutcome {
+            live: !timed,
+            ..RecordOutcome::default()
+        };
         if retain {
-            if self.history.len() == HISTORY_LIMIT {
-                self.history.pop_front();
-            }
-            self.history.push_back(TraceSample {
+            let trace = TraceSample {
                 step: sample.step,
                 time: sample.time,
                 solution: Arc::clone(&sample.solution),
-            });
+            };
+            if timed {
+                self.retained_count += 1;
+                let index = self.retained_count - 1;
+                if is_last || index.is_multiple_of(self.stride) {
+                    self.history.push_back(trace.clone());
+                    outcome.appended = Some(trace);
+                    if self.history.len() > TIMED_HISTORY_LIMIT {
+                        let mut compacted = VecDeque::with_capacity(self.history.len() / 2 + 1);
+                        for (index, sample) in self.history.drain(..).enumerate() {
+                            if index % 2 == 0 {
+                                compacted.push_back(sample);
+                            }
+                        }
+                        self.history = compacted;
+                        self.stride *= 2;
+                        outcome.compacted = true;
+                    }
+                }
+            } else {
+                if self.history.len() == HISTORY_LIMIT {
+                    self.history.pop_front();
+                    outcome.evicted = true;
+                }
+                self.history.push_back(trace.clone());
+                self.retained_count = self.history.len() as u64;
+                outcome.appended = Some(trace);
+            }
         }
         self.latest = Some(sample);
+        outcome
     }
 }
 
@@ -217,7 +265,7 @@ pub fn is_live_source(kind: Kind) -> bool {
 
 pub struct Run {
     commands: Sender<Command>,
-    mailbox: Arc<Mutex<Option<Snapshot>>>,
+    mailbox: Arc<Mutex<Mailbox>>,
     pub snapshot: Snapshot,
     pub mode: Mode,
     pub pause_pending: bool,
@@ -242,7 +290,7 @@ impl Run {
         };
         let component_kinds = circuit.components.iter().map(|part| part.kind).collect();
         let (commands, rx) = mpsc::channel();
-        let mailbox = Arc::new(Mutex::new(None));
+        let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&mailbox);
         thread::Builder::new()
             .name("cirtam-sampler".into())
@@ -266,12 +314,32 @@ impl Run {
             .mailbox
             .try_lock()
             .ok()
-            .and_then(|mut slot| slot.take());
-        if let Some(update) = update {
+            .map(|mut mailbox| std::mem::take(&mut *mailbox));
+        let Some(update) = update else {
+            return;
+        };
+        for change in update.changes {
+            match change {
+                HistoryChange::Append { samples, evicted } => {
+                    let mut samples = samples;
+                    let evicted = evicted.min(self.snapshot.history.len() + samples.len());
+                    let from_history = evicted.min(self.snapshot.history.len());
+                    for _ in 0..from_history {
+                        self.snapshot.history.pop_front();
+                    }
+                    samples.drain(..evicted - from_history);
+                    self.snapshot.history.extend(samples);
+                }
+                HistoryChange::Replace(samples) => {
+                    self.snapshot.history = VecDeque::from(samples);
+                }
+            }
+        }
+        if let Some(update) = update.update {
             if update.state != State::Running {
                 self.pause_pending = false;
             }
-            self.snapshot = update;
+            update.apply(&mut self.snapshot);
         }
     }
 
@@ -327,16 +395,124 @@ impl Pace {
     }
 }
 
+#[derive(Clone)]
+struct SnapshotUpdate {
+    analysis: Analysis,
+    state: State,
+    latest: Option<Sample>,
+    diagnostics: Arc<Vec<Diagnostic>>,
+    solve_duration: Option<Duration>,
+    failed_time: Option<f64>,
+    retained_count: u64,
+}
+
+impl SnapshotUpdate {
+    fn new(snapshot: &Snapshot) -> Self {
+        Self {
+            analysis: snapshot.analysis,
+            state: snapshot.state,
+            latest: snapshot.latest.clone(),
+            diagnostics: Arc::clone(&snapshot.diagnostics),
+            solve_duration: snapshot.solve_duration,
+            failed_time: snapshot.failed_time,
+            retained_count: snapshot.retained_count,
+        }
+    }
+
+    fn apply(self, snapshot: &mut Snapshot) {
+        snapshot.analysis = self.analysis;
+        snapshot.state = self.state;
+        snapshot.latest = self.latest;
+        snapshot.diagnostics = self.diagnostics;
+        snapshot.solve_duration = self.solve_duration;
+        snapshot.failed_time = self.failed_time;
+        snapshot.retained_count = self.retained_count;
+    }
+}
+
+enum HistoryChange {
+    Append {
+        samples: Vec<TraceSample>,
+        evicted: usize,
+    },
+    Replace(Vec<TraceSample>),
+}
+
+#[derive(Default)]
+struct Mailbox {
+    update: Option<SnapshotUpdate>,
+    changes: Vec<HistoryChange>,
+}
+
 struct Publisher {
-    mailbox: Arc<Mutex<Option<Snapshot>>>,
+    mailbox: Arc<Mutex<Mailbox>>,
     last: Option<Instant>,
     pending: bool,
+    pending_samples: Vec<TraceSample>,
+    evicted: usize,
+    replace: bool,
+    live: bool,
 }
 
 impl Publisher {
+    fn track(&mut self, outcome: RecordOutcome) {
+        self.live = outcome.live;
+        if outcome.compacted {
+            self.pending_samples.clear();
+            self.evicted = 0;
+            self.replace = true;
+        } else if !self.replace {
+            if let Some(sample) = outcome.appended {
+                self.pending_samples.push(sample);
+            }
+            if outcome.evicted {
+                self.evicted += 1;
+            }
+            // Live history is a rolling window: past one window of unpublished changes, resend it whole.
+            if self.live
+                && (self.evicted >= HISTORY_LIMIT || self.pending_samples.len() >= HISTORY_LIMIT)
+            {
+                self.pending_samples.clear();
+                self.evicted = 0;
+                self.replace = true;
+            }
+        }
+    }
+
     fn publish(&mut self, snapshot: &Snapshot) {
-        let update = snapshot.clone();
-        *self.mailbox.lock().expect("simulation mailbox") = Some(update);
+        let mut mailbox = self.mailbox.lock().expect("simulation mailbox");
+        mailbox.update = Some(SnapshotUpdate::new(snapshot));
+        let queued: usize = mailbox
+            .changes
+            .iter()
+            .map(|change| match change {
+                HistoryChange::Append { samples, .. } | HistoryChange::Replace(samples) => {
+                    samples.len()
+                }
+            })
+            .sum();
+        if self.replace {
+            mailbox.changes.clear();
+            mailbox.changes.push(HistoryChange::Replace(
+                snapshot.history.iter().cloned().collect(),
+            ));
+            self.pending_samples.clear();
+            self.evicted = 0;
+            self.replace = false;
+        } else if self.live && queued + self.pending_samples.len() > HISTORY_LIMIT {
+            mailbox.changes.clear();
+            mailbox.changes.push(HistoryChange::Replace(
+                snapshot.history.iter().cloned().collect(),
+            ));
+            self.pending_samples.clear();
+            self.evicted = 0;
+        } else if !self.pending_samples.is_empty() {
+            mailbox.changes.push(HistoryChange::Append {
+                samples: std::mem::take(&mut self.pending_samples),
+                evicted: std::mem::take(&mut self.evicted),
+            });
+        }
+        drop(mailbox);
         self.last = Some(Instant::now());
         self.pending = false;
     }
@@ -404,7 +580,7 @@ fn worker(
     analysis: Analysis,
     schedule: Schedule,
     commands: Receiver<Command>,
-    mailbox: Arc<Mutex<Option<Snapshot>>>,
+    mailbox: Arc<Mutex<Mailbox>>,
 ) {
     let mut run = Worker {
         snapshot: Snapshot {
@@ -436,6 +612,10 @@ fn worker(
         mailbox,
         last: None,
         pending: false,
+        pending_samples: Vec::new(),
+        evicted: 0,
+        replace: false,
+        live: false,
     };
 
     loop {
@@ -554,7 +734,7 @@ fn worker(
                 }
             }
         };
-        run.snapshot.record(
+        let outcome = run.snapshot.record(
             Sample {
                 step: run.next,
                 time,
@@ -562,7 +742,10 @@ fn worker(
                 solution: sample_solution,
             },
             schedule.retain(time),
+            schedule.end.is_some(),
+            is_last,
         );
+        publisher.track(outcome);
         if is_last {
             run.snapshot.state = State::Completed;
             publisher.publish(&run.snapshot);
@@ -684,9 +867,13 @@ mod tests {
             edits: HashMap::new(),
         };
         let mut publisher = Publisher {
-            mailbox: Arc::new(Mutex::new(None)),
+            mailbox: Arc::new(Mutex::new(Mailbox::default())),
             last: None,
             pending: false,
+            pending_samples: Vec::new(),
+            evicted: 0,
+            replace: false,
+            live: false,
         };
         assert!(worker.pacing_wait(0.0, 1.0, now).is_zero());
         let late = now + Duration::from_millis(108);
@@ -882,7 +1069,7 @@ mod tests {
         let latest = run.snapshot.latest.as_ref().unwrap();
         assert_eq!(latest.step, 3);
         assert_eq!(latest.time, 2.5e-3);
-        assert!((latest.solution.readings[2].voltage - 2.1290830381739472).abs() < 1e-12);
+        assert!((latest.solution.readings[2].voltage - 2.129_083_038_173_947).abs() < 1e-12);
         assert!(
             (latest.solution.readings[2].current.unwrap() - 0.007870916961826052).abs() < 1e-12
         );
@@ -963,6 +1150,7 @@ mod tests {
                     .collect::<Vec<_>>(),
                 expected_samples[skipped..]
             );
+            assert_eq!(run.snapshot.retained_count, (3 - skipped) as u64);
             let last = run.snapshot.latest.as_ref().unwrap();
             assert_eq!((last.step, last.time), (3, all.end));
             assert_eq!(last.solution.readings.len(), full_readings.len());
@@ -988,6 +1176,7 @@ mod tests {
         assert_eq!(run.snapshot.analysis, Analysis::Transient);
         assert!(run.snapshot.latest.is_none());
         assert!(run.snapshot.history.is_empty());
+        assert_eq!(run.snapshot.retained_count, 0);
         assert!(run.snapshot.diagnostics.is_empty());
         assert_eq!(run.snapshot.failed_time, None);
     }
@@ -1084,6 +1273,318 @@ mod tests {
             "{:?}",
             continued.snapshot.diagnostics
         );
+    }
+
+    fn dummy_sample(step: u64, time: f64) -> Sample {
+        Sample {
+            step,
+            time,
+            circuit: Arc::new(Circuit::default()),
+            solution: Arc::new(Solution {
+                readings: Vec::new(),
+                diagnostics: Vec::new(),
+            }),
+        }
+    }
+
+    fn mailbox_run(analysis: Analysis) -> (Run, Publisher) {
+        let mailbox = Arc::new(Mutex::new(Mailbox::default()));
+        let (commands, receiver) = mpsc::channel();
+        drop(receiver);
+        let run = Run {
+            commands,
+            mailbox: Arc::clone(&mailbox),
+            snapshot: Snapshot {
+                analysis,
+                ..Snapshot::default()
+            },
+            mode: Mode::Timed,
+            pause_pending: false,
+            component_kinds: Vec::new(),
+        };
+        let publisher = Publisher {
+            mailbox,
+            last: None,
+            pending: false,
+            pending_samples: Vec::new(),
+            evicted: 0,
+            replace: false,
+            live: false,
+        };
+        (run, publisher)
+    }
+
+    #[test]
+    fn mailbox_batches_published_before_poll_keep_every_sample() {
+        let (mut run, mut publisher) = mailbox_run(Analysis::Transient);
+        let mut worker = Snapshot {
+            analysis: Analysis::Transient,
+            ..Snapshot::default()
+        };
+        for step in 1..=5 {
+            let outcome = worker.record(dummy_sample(step, step as f64), true, true, false);
+            publisher.track(outcome);
+            if step == 3 {
+                publisher.publish(&worker);
+            }
+        }
+        publisher.publish(&worker);
+
+        assert!(run.snapshot.history.is_empty());
+        run.poll();
+        assert_eq!(
+            run.snapshot
+                .history
+                .iter()
+                .map(|sample| sample.step)
+                .collect::<Vec<_>>(),
+            [1, 2, 3, 4, 5]
+        );
+        assert_eq!(run.snapshot.retained_count, 5);
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 5);
+    }
+
+    #[test]
+    fn mailbox_batches_across_thinning_compaction_keep_every_retained_sample() {
+        let (mut run, mut publisher) = mailbox_run(Analysis::Transient);
+        let mut worker = Snapshot {
+            analysis: Analysis::Transient,
+            ..Snapshot::default()
+        };
+        let mut publishes = 0;
+        for step in 1..=10_000 {
+            let is_last = step == 10_000;
+            let outcome = worker.record(dummy_sample(step, step as f64), true, true, is_last);
+            let compacted = outcome.compacted;
+            publisher.track(outcome);
+            if is_last {
+                worker.state = State::Completed;
+            }
+            if compacted || step % 500 == 0 || is_last {
+                publisher.publish(&worker);
+                publishes += 1;
+            }
+        }
+
+        assert!(publishes > 2);
+        assert!(run.snapshot.history.is_empty());
+        run.poll();
+        assert_eq!(run.snapshot.retained_count, 10_000);
+        assert_eq!(run.snapshot.history.len(), 2501);
+        let worker_entries: Vec<_> = worker
+            .history
+            .iter()
+            .map(|sample| (sample.step, sample.time))
+            .collect();
+        let ui_entries: Vec<_> = run
+            .snapshot
+            .history
+            .iter()
+            .map(|sample| (sample.step, sample.time))
+            .collect();
+        assert_eq!(ui_entries, worker_entries);
+        assert!(ui_entries.windows(2).all(|pair| pair[0].0 < pair[1].0));
+        assert_eq!(ui_entries.first().unwrap().0, 1);
+        assert_eq!(ui_entries.last().unwrap().0, 10_000);
+    }
+
+    #[test]
+    fn mailbox_live_publishes_before_poll_keep_the_rolling_history_correct() {
+        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let mut worker = Snapshot::default();
+        for step in 0..1000 {
+            let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
+            publisher.track(outcome);
+        }
+        publisher.publish(&worker);
+        for step in 1000..3000 {
+            let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
+            publisher.track(outcome);
+        }
+        publisher.publish(&worker);
+
+        assert!(run.snapshot.history.is_empty());
+        run.poll();
+        assert_eq!(run.snapshot.history.len(), HISTORY_LIMIT);
+        assert_eq!(
+            run.snapshot.history.front().unwrap().step,
+            3000 - HISTORY_LIMIT as u64
+        );
+        assert_eq!(run.snapshot.history.back().unwrap().step, 2999);
+        assert!(run
+            .snapshot
+            .history
+            .iter()
+            .map(|sample| sample.step)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|pair| pair[0] + 1 == pair[1]));
+    }
+
+    #[test]
+    fn mailbox_live_burst_keeps_history_bounded_and_keeps_latest_samples() {
+        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let mut worker = Snapshot::default();
+        for step in 0..5000 {
+            let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
+            publisher.track(outcome);
+        }
+        publisher.publish(&worker);
+
+        run.poll();
+        assert_eq!(run.snapshot.history.len(), HISTORY_LIMIT);
+        assert_eq!(run.snapshot.history.front().unwrap().step, 5000 - 1024);
+        assert_eq!(run.snapshot.history.back().unwrap().step, 4999);
+        assert_eq!(run.snapshot.retained_count, HISTORY_LIMIT as u64);
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 4999);
+    }
+
+    #[test]
+    fn mailbox_live_bursts_without_polling_stay_bounded() {
+        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let mut worker = Snapshot::default();
+        let queued = |publisher: &Publisher| -> usize {
+            let mailbox = publisher.mailbox.lock().unwrap();
+            let in_mailbox: usize = mailbox
+                .changes
+                .iter()
+                .map(|change| match change {
+                    HistoryChange::Append { samples, .. } | HistoryChange::Replace(samples) => {
+                        samples.len()
+                    }
+                })
+                .sum();
+            in_mailbox + publisher.pending_samples.len()
+        };
+        let mut step = 0;
+        for _ in 0..8 {
+            for _ in 0..700 {
+                let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
+                publisher.track(outcome);
+                step += 1;
+                assert!(publisher.pending_samples.len() <= HISTORY_LIMIT);
+            }
+            publisher.publish(&worker);
+            assert!(queued(&publisher) <= HISTORY_LIMIT);
+        }
+        for _ in 0..3000 {
+            let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
+            publisher.track(outcome);
+            step += 1;
+        }
+        publisher.publish(&worker);
+        {
+            let mailbox = publisher.mailbox.lock().unwrap();
+            assert_eq!(mailbox.changes.len(), 1);
+            assert!(matches!(mailbox.changes[0], HistoryChange::Replace(_)));
+        }
+        assert!(queued(&publisher) <= HISTORY_LIMIT);
+
+        run.poll();
+        let steps: Vec<_> = run.snapshot.history.iter().map(|s| s.step).collect();
+        assert_eq!(steps, (step - 1024..step).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn timed_history_thins_beyond_the_cap_and_reports_the_retained_total() {
+        let settings = Settings {
+            timestep: 1.0,
+            end: 10_000.0,
+            save_from: 2.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(divider(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+        assert_eq!(run.snapshot.analysis, Analysis::Dc);
+        assert_eq!(run.snapshot.retained_count, 9_999);
+        assert_eq!(run.snapshot.history.len(), 2501);
+        assert!(run.snapshot.history.len() <= TIMED_HISTORY_LIMIT);
+        let first = run.snapshot.history.front().unwrap();
+        let last = run.snapshot.history.back().unwrap();
+        assert_eq!((first.step, first.time), (2, 2.0));
+        assert_eq!((last.step, last.time), (10_000, 10_000.0));
+        assert!(run
+            .snapshot
+            .history
+            .iter()
+            .all(|sample| sample.step >= 2 && sample.step <= 10_000));
+        assert!(run
+            .snapshot
+            .history
+            .iter()
+            .map(|sample| (sample.step, sample.time))
+            .collect::<Vec<_>>()
+            .windows(2)
+            .all(|pair| pair[0].0 < pair[1].0 && pair[0].1 < pair[1].1));
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 10_000);
+    }
+
+    #[test]
+    fn timed_save_window_at_the_end_retains_only_the_final_sample() {
+        let settings = Settings {
+            timestep: 1.0,
+            end: 10.0,
+            save_from: 10.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(divider(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+        let samples: Vec<_> = run
+            .snapshot
+            .history
+            .iter()
+            .map(|sample| (sample.step, sample.time))
+            .collect();
+        assert_eq!(samples, [(10, 10.0)]);
+        assert_eq!(run.snapshot.retained_count, 1);
+    }
+
+    #[test]
+    fn timed_failure_keeps_prior_retained_samples_without_the_failed_step() {
+        let settings = Settings {
+            timestep: 1.0,
+            end: 1e12,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(divider(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 2)
+        });
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        let prior_history: Vec<_> = run
+            .snapshot
+            .history
+            .iter()
+            .map(|sample| (sample.step, sample.time))
+            .collect();
+        let prior_retained = run.snapshot.retained_count;
+        assert!(prior_history.len() >= 2);
+
+        // Inject a value the Timed UI would reject so the next solved step fails.
+        run.commands.send(Command::Source(0, f64::MAX)).unwrap();
+        run.resume();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Failed);
+
+        let failed_time = run.snapshot.failed_time.unwrap();
+        let failed_step = failed_time as u64;
+        assert_eq!(
+            run.snapshot
+                .history
+                .iter()
+                .map(|sample| (sample.step, sample.time))
+                .collect::<Vec<_>>(),
+            prior_history
+        );
+        assert_eq!(run.snapshot.retained_count, prior_retained);
+        assert!(prior_history.iter().all(|&(step, _)| step < failed_step));
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, failed_step - 1);
     }
 
     #[test]

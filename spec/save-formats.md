@@ -2,12 +2,14 @@
 
 Component center coordinates and wire endpoint coordinates must be in the inclusive range `-100000…100000` on each axis. Node IDs must be nonnegative integers no greater than `2^63−1`.
 
-The desktop extension is `.crtm`. The `.crtmi` extension is reserved for
-the future web edition. Cirtam 0.1 reads and writes UTF-8 JSON with the
-top-level fields `format` (the string `cirtam`), `version`, and `circuit`.
-The editor saves version 2 with explicit connection records. Version 1
-documents with either `cirtam` or the legacy `cirmat` identifier still
-open. Older readers need an update to read version 2.
+The desktop extension is `.crtm`. The `.crtmi` extension is provisionally
+reserved for a possible future web edition, though sharing `.crtm` is preferred
+unless web-only requirements justify a separate format. Cirtam reads and writes
+UTF-8 JSON with the top-level fields `format` (the string `cirtam`), `version`,
+and `circuit`. The editor saves version 2 with explicit connection records.
+Version 1 documents (from the pre-reset `0.1` baseline) with either `cirtam` or
+the legacy `cirmat` identifier still open. Older readers need an update to read
+version 2.
 
 The circuit contains `components` and `wires` arrays. Each component
 contains:
@@ -47,7 +49,9 @@ tolerance change before Apply can succeed.
 
 With rotation 0, terminal 1 is two grid steps left of center and terminal 2
 is two steps right. Ground has only terminal 1. A wire is a pair of distinct
-points such as `[[0, 1], [2, 3]]`. Slanted segments are allowed.
+points such as `[[0, 1], [2, 3]]`. Slanted segments are allowed. (This 1- and
+2-terminal layout applies to the current linear components; general N-terminal
+geometry is planned before 3+ pin devices in `0.0.40`.)
 
 Version 2 adds a `connections` object with two arrays. Its `terminals`
 array parallels `components` and contains one node ID per terminal in
@@ -93,6 +97,24 @@ documents written before 0.0.7 open with their original component values and
 connections. A reader older than 0.0.7 does not recognize `StepVoltage` and
 cannot open a document that contains one; update that reader before exchanging
 such a file.
+
+## Schema evolution and forward compatibility
+
+Keeping the file version at 2 while adding new component kinds and optional
+kind-specific fields has two known limits:
+
+- Older version 2 readers pass the top-level version check and fail inside JSON
+  deserialization with a low-level schema error rather than a clear message
+  indicating a newer file feature.
+- Adding separate optional fields directly onto `Component` (`ratings`,
+  `actual_ohms`, `step`, and future device parameters) grows cross-field
+  rejection rules quadratically across component kinds.
+
+Before adding inductors, sinusoidal sources, and semiconductors, roadmap slot
+`0.0.24` plans an extensible component-parameter representation (such as a
+tagged parameter schema or `.crtm` version 3 with explicit feature/version
+diagnostics) while preserving load compatibility with version 1 and version 2
+documents.
 
 Files store circuit geometry and values. Selection, editor history, zoom,
 and simulation results are session state.
