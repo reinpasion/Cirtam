@@ -5,9 +5,10 @@ capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
 their capacitance, position, rotation, terminals, and wiring; the
 [save format](save-formats.md) documents the representation. Cirtam 0.0.13
 uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
-capacitor. Cirtam 0.0.15 plots retained Timed transient samples, showing voltage
-by default with the existing current selection available. A saved RC example
-with trace-inspection improvements and Live transient runs are planned in the
+capacitor. Cirtam 0.0.15 plots retained Timed transient samples, and Cirtam 0.0.16
+adds the saved RC example circuit (`examples/rc-charge.crtm`), smart default
+trace selection with Ground current handling, transient current verification,
+and hover sample readout. Live transient runs remain planned in the
 [roadmap](../docs/roadmap.md).
 
 ## Capacitance entry
@@ -31,7 +32,7 @@ terminal voltages are known, report their difference using the convention above.
 If opening the capacitor branch leaves a node voltage undetermined,
 report a floating-node diagnostic for the affected node.
 
-> Implementation status (0.0.15): DC-only solves (`solver::solve`, Live mode,
+> Implementation status (0.0.16): DC-only solves (`solver::solve`, Live mode,
 > and `cirtam-inspect`) currently reject circuits containing capacitors and
 > direct users to Timed mode. Enabling capacitor DC operating-point solving
 > alongside explicit DC vs. Transient mode selection is scheduled in the
@@ -107,8 +108,11 @@ Since 0.0.15, the app plots one selected transient trace using direct
 sample-to-sample segments over retained samples only (no synthesized zero-time
 point). Timed history retains up to 4,096 samples; when more are produced, the
 worker keeps every other sample, doubles the stride, and always keeps the final
-step, and the plot reports retained and total counts. The reference run plots
-only its retained samples for both open and late save windows.
+step, and the plot reports retained and total counts. Since 0.0.16, trace
+selection defaults to a relevant component (such as a capacitor in transient runs),
+disables Current on Ground, and provides a hover `(t, value)` readout snapped
+to the nearest retained sample. The reference run plots only its retained
+samples for both open and late save windows.
 
 ## Reference circuit
 

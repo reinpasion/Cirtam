@@ -548,3 +548,40 @@ fn finer_steps_move_closer_to_the_continuous_rc_response() {
     assert!(charge_errors[2] < 0.02);
     assert!(discharge_errors[2] < 0.02);
 }
+
+#[test]
+fn saved_rc_example_round_trips_and_matches_first_millisecond_reference() {
+    let raw = include_str!("../../../examples/rc-charge.crtm");
+    let (version, circuit) = cirtam_core::persistence::decode_with_version(raw).unwrap();
+    assert_eq!(version, 2);
+    circuit.validate().unwrap();
+
+    let encoded = cirtam_core::persistence::encode(&circuit).unwrap();
+    let (reopened_version, reopened) =
+        cirtam_core::persistence::decode_with_version(&encoded).unwrap();
+    assert_eq!(reopened_version, 2);
+    assert_eq!(reopened, circuit);
+
+    let mut state = TransientState::initial(&circuit);
+    let config = TransientConfig::new(1e-3).unwrap();
+    let solution = state.step_backward_euler(&circuit, config).unwrap();
+    assert!(
+        solution.diagnostics.is_empty(),
+        "{:?}",
+        solution.diagnostics
+    );
+
+    let source = &solution.readings[0];
+    let resistor = &solution.readings[1];
+    let capacitor = &solution.readings[2];
+    let ground = &solution.readings[3];
+    let expected_cap_voltage = 10.0 / 11.0;
+    let expected_current = 10.0 / 1100.0;
+
+    assert!((capacitor.voltage - expected_cap_voltage).abs() < 1e-12);
+    assert!((capacitor.current.unwrap() - expected_current).abs() < 1e-12);
+    assert!((resistor.current.unwrap() - expected_current).abs() < 1e-12);
+    assert!((source.current.unwrap() + expected_current).abs() < 1e-12);
+    assert_eq!(ground.voltage, 0.0);
+    assert_eq!(ground.current, None);
+}

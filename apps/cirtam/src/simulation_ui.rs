@@ -1,5 +1,5 @@
 use crate::simulation::{Analysis, Settings, Snapshot};
-use cirtam_core::circuit::Circuit;
+use cirtam_core::circuit::{Circuit, Kind};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Stroke, StrokeKind};
 
 pub fn settings(ui: &mut egui::Ui, settings: &mut Settings) {
@@ -42,7 +42,7 @@ fn step_points(samples: impl Iterator<Item = Pos2>) -> Vec<Pos2> {
     points
 }
 
-fn time_label(value: f64) -> String {
+fn metric_with_unit(value: f64, unit: &str) -> String {
     let magnitude = value.abs();
     let (scale, prefix) = if magnitude != 0.0 && (1e-12..1e12).contains(&magnitude) {
         [
@@ -61,7 +61,14 @@ fn time_label(value: f64) -> String {
     } else {
         (1.0, "")
     };
-    format!("{} {}s", crate::app::display_number(value / scale), prefix)
+    format!(
+        "{} {prefix}{unit}",
+        crate::app::display_number(value / scale)
+    )
+}
+
+fn time_label(value: f64) -> String {
+    metric_with_unit(value, "s")
 }
 
 fn time_labels(start: f64, end: f64) -> (String, String) {
@@ -71,6 +78,41 @@ fn time_labels(start: f64, end: f64) -> (String, String) {
     }
     // Shortest round-trip decimals keep narrow offset windows distinguishable.
     (format!("{start} s"), format!("{end} s"))
+}
+
+fn normalize(value: f64, from: f64, to: f64) -> f32 {
+    let magnitude = from.abs().max(to.abs());
+    let span = if magnitude == 0.0 {
+        0.0
+    } else {
+        // Scaling first keeps subtraction finite for opposite extreme values.
+        to / magnitude - from / magnitude
+    };
+    if span == 0.0 || !span.is_finite() {
+        0.5
+    } else {
+        ((value / magnitude - from / magnitude) / span) as f32
+    }
+}
+
+fn component_has_current(kind: Kind) -> bool {
+    kind != Kind::Ground
+}
+
+fn default_priority(kind: Kind, analysis: Analysis) -> u8 {
+    match analysis {
+        Analysis::Transient => match kind {
+            Kind::Capacitor => 0,
+            Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 1,
+            Kind::StepVoltage | Kind::Voltage | Kind::Current => 2,
+            Kind::Ground => 3,
+        },
+        Analysis::Dc => match kind {
+            Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 0,
+            Kind::Voltage | Kind::Current | Kind::StepVoltage | Kind::Capacitor => 1,
+            Kind::Ground => 2,
+        },
+    }
 }
 
 fn trace_values(snapshot: &Snapshot, component: usize, current: bool) -> Vec<(f64, f64)> {
@@ -98,30 +140,56 @@ fn trace_points(
     max: f64,
     rect: egui::Rect,
 ) -> Vec<Pos2> {
-    let scale = |value: f64, from: f64, to: f64| {
-        let magnitude = from.abs().max(to.abs());
-        let span = if magnitude == 0.0 {
-            0.0
-        } else {
-            // Scaling first keeps subtraction finite for opposite extreme values.
-            to / magnitude - from / magnitude
-        };
-        if span == 0.0 || !span.is_finite() {
-            0.5
-        } else {
-            ((value / magnitude - from / magnitude) / span) as f32
-        }
-    };
     let samples = values.iter().map(|&(time, value)| {
         pos2(
-            egui::lerp(rect.x_range(), scale(time, start, end)),
-            egui::lerp(rect.bottom()..=rect.top(), scale(value, min, max)),
+            egui::lerp(rect.x_range(), normalize(time, start, end)),
+            egui::lerp(rect.bottom()..=rect.top(), normalize(value, min, max)),
         )
     });
     match analysis {
         Analysis::Dc => step_points(samples),
         Analysis::Transient => samples.collect(),
     }
+}
+
+fn nearest_sample_index(
+    values: &[(f64, f64)],
+    start: f64,
+    end: f64,
+    rect: egui::Rect,
+    pointer_x: f32,
+) -> Option<usize> {
+    if values.is_empty() {
+        return None;
+    }
+    if values.len() == 1 {
+        return Some(0);
+    }
+    let x_at = |index: usize| egui::lerp(rect.x_range(), normalize(values[index].0, start, end));
+    let right = values.partition_point(|&(time, _)| {
+        egui::lerp(rect.x_range(), normalize(time, start, end)) <= pointer_x
+    });
+    if right == 0 {
+        return Some(0);
+    }
+    if right >= values.len() {
+        return Some(values.len() - 1);
+    }
+    let left = right - 1;
+    if (pointer_x - x_at(left)).abs() <= (x_at(right) - pointer_x).abs() {
+        Some(left)
+    } else {
+        Some(right)
+    }
+}
+
+fn format_cursor_readout(time: f64, value: f64, unit: &str, start: f64, end: f64) -> String {
+    let time_text = if start != end && time_label(start) == time_label(end) {
+        format!("{time} s")
+    } else {
+        time_label(time)
+    };
+    format!("At {time_text}: {}", metric_with_unit(value, unit))
 }
 
 #[derive(Default)]
@@ -131,6 +199,19 @@ pub struct TraceSelection {
 }
 
 impl TraceSelection {
+    pub fn for_circuit(circuit: &Circuit, analysis: Analysis) -> Self {
+        let component = circuit
+            .components
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, part)| default_priority(part.kind, analysis))
+            .map_or(0, |(index, _)| index);
+        Self {
+            component,
+            current: false,
+        }
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -142,6 +223,10 @@ impl TraceSelection {
             return;
         }
         self.component = self.component.min(circuit.components.len() - 1);
+        let has_current = component_has_current(circuit.components[self.component].kind);
+        if !has_current {
+            self.current = false;
+        }
         let name = |index: usize| {
             let component = &circuit.components[index];
             if component.label.is_empty() {
@@ -170,7 +255,12 @@ impl TraceSelection {
                             }
                         });
                     ui.selectable_value(&mut self.current, false, "Voltage");
-                    ui.selectable_value(&mut self.current, true, "Current");
+                    ui.add_enabled_ui(has_current, |ui| {
+                        ui.selectable_value(&mut self.current, true, "Current")
+                            .on_disabled_hover_text(
+                                "Current is undefined at the ground reference.",
+                            );
+                    });
                 });
                 let values = trace_values(snapshot, self.component, self.current);
                 let Some(&(start, first)) = values.first() else {
@@ -223,6 +313,34 @@ impl TraceSelection {
                     font,
                     ui.visuals().text_color(),
                 );
+                if let Some(index) = response
+                    .hover_pos()
+                    .and_then(|pos| nearest_sample_index(&values, start, end, rect, pos.x))
+                {
+                    let (sample_time, sample_value) = values[index];
+                    let sample_pos = pos2(
+                        egui::lerp(rect.x_range(), normalize(sample_time, start, end)),
+                        egui::lerp(
+                            rect.bottom()..=rect.top(),
+                            normalize(sample_value, min, max),
+                        ),
+                    );
+                    painter.vline(
+                        sample_pos.x,
+                        rect.y_range(),
+                        Stroke::new(1.0_f32, ui.visuals().weak_text_color()),
+                    );
+                    painter.circle_filled(sample_pos, 3.0, color);
+                    ui.monospace(format_cursor_readout(
+                        sample_time,
+                        sample_value,
+                        unit,
+                        start,
+                        end,
+                    ));
+                } else {
+                    ui.monospace("Hover over the plot to inspect a sample.");
+                }
                 let first_step = snapshot.history.front().expect("nonempty trace").step;
                 let last_step = snapshot.history.back().expect("nonempty trace").step;
                 let retained = snapshot.history.len();
@@ -445,5 +563,172 @@ mod tests {
         assert!(extreme
             .iter()
             .all(|point| point.x.is_finite() && point.y.is_finite()));
+    }
+
+    fn saved_rc_snapshot(save_from: f64) -> (Circuit, Snapshot) {
+        use crate::simulation::{self, Run, State};
+        use cirtam_core::persistence;
+        use std::time::{Duration, Instant};
+
+        let circuit =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let settings = simulation::Settings {
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from,
+            ..simulation::Settings::default()
+        };
+        let mut run = Run::start(circuit.clone(), &settings).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            run.poll();
+            if run.snapshot.state == State::Completed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "transient run did not complete");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        (circuit, run.snapshot.clone())
+    }
+
+    #[test]
+    fn default_trace_selection_prefers_relevant_component_and_flags_ground() {
+        let rc = cirtam_core::persistence::decode(include_str!("../../../examples/rc-charge.crtm"))
+            .unwrap();
+        let selection = TraceSelection::for_circuit(&rc, Analysis::Transient);
+        assert_eq!(selection.component, 2);
+        assert!(!selection.current);
+
+        let dc_with_leading_ground = Circuit {
+            components: vec![
+                cirtam_core::circuit::Component::new(
+                    Kind::Ground,
+                    cirtam_core::circuit::Point(0, 0),
+                ),
+                cirtam_core::circuit::Component::new(
+                    Kind::Voltage,
+                    cirtam_core::circuit::Point(4, 0),
+                ),
+                cirtam_core::circuit::Component::new(
+                    Kind::Resistor,
+                    cirtam_core::circuit::Point(8, 0),
+                ),
+            ],
+            ..Circuit::default()
+        };
+        assert_eq!(
+            TraceSelection::for_circuit(&dc_with_leading_ground, Analysis::Dc).component,
+            2
+        );
+
+        let ground_only = Circuit {
+            components: vec![cirtam_core::circuit::Component::new(
+                Kind::Ground,
+                cirtam_core::circuit::Point(0, 0),
+            )],
+            ..Circuit::default()
+        };
+        assert_eq!(
+            TraceSelection::for_circuit(&ground_only, Analysis::Dc).component,
+            0
+        );
+
+        for kind in Kind::ALL {
+            assert_eq!(component_has_current(kind), kind != Kind::Ground);
+        }
+    }
+
+    #[test]
+    fn saved_rc_transient_current_traces_match_reference() {
+        for (save_from, expected) in [
+            (
+                0.0,
+                vec![
+                    (1e-3, 10.0 / 1100.0),
+                    (2e-3, 100.0 / 12_100.0),
+                    (2.5e-3, (10.0 - 2.129_083_038_173_947) / 1000.0),
+                ],
+            ),
+            (
+                1.5e-3,
+                vec![
+                    (2e-3, 100.0 / 12_100.0),
+                    (2.5e-3, (10.0 - 2.129_083_038_173_947) / 1000.0),
+                ],
+            ),
+        ] {
+            let (_circuit, snapshot) = saved_rc_snapshot(save_from);
+            let capacitor_currents = trace_values(&snapshot, 2, true);
+            assert_eq!(capacitor_currents.len(), expected.len());
+            for ((time, actual), (expected_time, expected_current)) in
+                capacitor_currents.iter().zip(&expected)
+            {
+                assert_eq!(*time, *expected_time);
+                assert!((actual - expected_current).abs() < 1e-12);
+            }
+
+            let source_currents = trace_values(&snapshot, 0, true);
+            assert_eq!(source_currents.len(), expected.len());
+            for ((_, source_current), (_, expected_current)) in
+                source_currents.iter().zip(&expected)
+            {
+                assert!((source_current + expected_current).abs() < 1e-12);
+            }
+
+            assert!(trace_values(&snapshot, 3, true).is_empty());
+        }
+    }
+
+    #[test]
+    fn nearest_sample_index_handles_non_uniform_steps_edges_and_singletons() {
+        let rect = egui::Rect::from_min_size(pos2(10.0, 20.0), vec2(150.0, 100.0));
+        let empty: [(f64, f64); 0] = [];
+        assert_eq!(nearest_sample_index(&empty, 0.0, 1.0, rect, 50.0), None);
+        assert_eq!(
+            nearest_sample_index(&[(1e-3, 0.5)], 1e-3, 1e-3, rect, 12.0),
+            Some(0)
+        );
+
+        let values = [(1e-3, 0.9), (2e-3, 1.7), (2.5e-3, 2.1)];
+        assert_eq!(
+            nearest_sample_index(&values, 1e-3, 2.5e-3, rect, 0.0),
+            Some(0)
+        );
+        assert_eq!(
+            nearest_sample_index(&values, 1e-3, 2.5e-3, rect, 10.0),
+            Some(0)
+        );
+        assert_eq!(
+            nearest_sample_index(&values, 1e-3, 2.5e-3, rect, 105.0),
+            Some(1)
+        );
+        assert_eq!(
+            nearest_sample_index(&values, 1e-3, 2.5e-3, rect, 140.0),
+            Some(2)
+        );
+        assert_eq!(
+            nearest_sample_index(&values, 1e-3, 2.5e-3, rect, 200.0),
+            Some(2)
+        );
+    }
+
+    #[test]
+    fn cursor_readout_formats_si_units_signs_and_narrow_windows() {
+        assert_eq!(
+            format_cursor_readout(1e-3, 10.0 / 11.0, "V", 1e-3, 2.5e-3),
+            "At 1 ms: 909.090909 mV"
+        );
+        assert_eq!(
+            format_cursor_readout(1e-3, 10.0 / 1100.0, "A", 1e-3, 2.5e-3),
+            "At 1 ms: 9.090909 mA"
+        );
+        assert_eq!(
+            format_cursor_readout(1e-3, -10.0 / 1100.0, "A", 1e-3, 2.5e-3),
+            "At 1 ms: -9.090909 mA"
+        );
+        assert_eq!(
+            format_cursor_readout(1.0000001, 2.5, "V", 1.0000001, 1.0000002),
+            "At 1.0000001 s: 2.5 V"
+        );
     }
 }

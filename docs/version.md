@@ -2,6 +2,14 @@
 
 Completed updates are listed newest first.
 
+## 0.0.16 — Saved RC example and trace inspection
+
+- Added [examples/rc-charge.crtm](../examples/rc-charge.crtm), a `.crtm` v2 saved reference RC circuit (`1 kΩ`, `10 µF`, `0 → 10 V` instantaneous step), verified to round-trip cleanly and solve to approximately `0.909091 V` and `+9.090909 mA` at `1 ms`.
+- Updated trace selection in the plot window to pick a relevant default component for the active analysis (preferring capacitors in transient runs and resistors or meters in DC runs) instead of always starting on component index `0`.
+- Disabled the **Current** toggle (with an explanatory hover message) and fell back cleanly to Voltage whenever Ground is selected, since current is undefined at the ground reference.
+- Added hover `(t, value)` sample inspection on both DC and transient plots, snapping to the nearest retained sample with a vertical hairline, highlighted dot, and SI-formatted readout (with higher-precision fallback on narrow offset time windows).
+- Verified transient current traces on the saved RC circuit for both open and late save windows, hover snapping on non-uniform steps, and an end-to-end desktop test inspecting the `1 ms` capacitor voltage (`909.090909 mV`) and current (`9.090909 mA`). The `.crtm` format is unchanged.
+
 ## 0.0.15 — Transient trace plotting and bounded Timed history
 
 - Timed transient runs now show a **Transient samples** window plotting one selected voltage or current trace. DC runs keep the **DC operating-point samples** window and its stair-step rendering. Transient samples use direct point-to-point segments and only retained solved readings; no zero-time sample is synthesized. A single sample renders as a dot, and an empty selection explains that no retained samples exist.

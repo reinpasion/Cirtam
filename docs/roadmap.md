@@ -6,34 +6,31 @@ This roadmap is a direction for incremental work, not a promise that every item 
 
 ## Versioning
 
-- **Shipped sequence (`0.0.1`–`0.0.15`):** Small incremental releases incrementing the patch number by one.
+- **Shipped sequence (`0.0.1`–`0.0.16`):** Small incremental releases incrementing the patch number by one.
 - **Candidate `0.1.0` (Linear Circuits Desktop):** Complete introductory linear DC, transient, and AC desktop simulator.
 - **Post-`0.1.0` tracks (`0.2.0`+ toward `1.0.0`):** Independent capability tracks (Nonlinear Electronics, Digital Logic, Power & Magnetics), keeping small `0.x.y` incremental releases along each track.
 - **Future version numbers live here only:** Outside this file, reference upcoming milestones by name rather than by speculative version numbers. Assign the next `0.x.y` number only when a milestone becomes the **Next release**.
 - **File formats vs. app versions:** Keep `.crtm` format versions (`v1`, `v2`, `v3`) decoupled from app version numbers (`0.0.x`, `0.1.0`, `1.0.0`).
 - **Release readiness:** Keep Cargo package versions, the user-facing version, and [version history](version.md) aligned. Keep unfinished features out of releases until behavior is defined, reviewed, checked, and saved-file compatibility is verified.
 
-## Shipped (`0.0.1`–`0.0.15`)
+## Shipped (`0.0.1`–`0.0.16`)
 
-Cirtam currently provides a native desktop editor, `.crtm` v1/v2 persistence, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, fixed-step Backward Euler transient solving in Timed mode, bounded full-span Timed history (4,096-sample thinning via an incremental mailbox), and single-trace transient plotting. Current limits: Live mode and `cirtam-inspect` remain DC-only, and solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for details on `0.0.1`–`0.0.15`.
+Cirtam currently provides a native desktop editor, `.crtm` v1/v2 persistence, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, fixed-step Backward Euler transient solving in Timed mode, bounded full-span Timed history (4,096-sample thinning via an incremental mailbox), single-trace transient plotting with smart default component selection, Ground current handling, hover `(t, value)` inspection, and the saved RC reference example (`examples/rc-charge.crtm`). Current limits: Live mode and `cirtam-inspect` remain DC-only, and solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for details on `0.0.1`–`0.0.16`.
 
-## Next release (`0.0.16` — Saved RC example and trace inspection)
+## Next release (`0.0.17` — Live transient worker prep)
 
-Open a saved RC circuit and inspect its charging curve end-to-end:
+Prepare the worker and Live edit policy behind the existing `Mode::Live` transient gate before lifting it:
 
-- **User workflow & acceptance check:** Open `examples/rc-charge.crtm` (`1 kΩ`, `10 µF`, `0 → 10 V` instantaneous step), run in Timed mode with a `1 ms` timestep, select the capacitor, and read approximately **`0.909091 V` and `+9.090909 mA` at `1 ms`** (matching [spec/capacitor.md](../spec/capacitor.md#reference-circuit)).
 - **Changes needed:**
-  1. Add the saved RC example circuit and a focused end-to-end desktop regression test.
-  2. Default trace selection to a relevant circuit component (preferring reactive/resistive parts over Ground) and handle unavailable readings cleanly (e.g., Ground current).
-  3. Verify transient current traces against the reference circuit.
-  4. Add a hover `(t, value)` cursor readout on the plot so intermediate timestamps (such as `1 ms` on a longer run) can be inspected without shortening `End time`.
+  1. Unify the worker clock on `TransientState::time_seconds` (passing fixed `dt` directly on non-final steps instead of subtracting a second schedule clock).
+  2. **Explicitly block all Live edits during transient runs** (`Run::can_edit_sources()` returns `false` and `Run::queue_source()` rejects rather than `Runner::Transient` silently dropping edits).
+  3. Verify pause/resume, Stop/fresh restart, and bounded 1,024-sample Live rolling history on transient state.
 
 ## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
 
 Each milestone below should ship as small, reviewable releases; assign version numbers as each becomes next.
 
-### 1. Live transient RC runs (2 small releases)
-- **Worker prep (hidden behind existing Live gate):** Unify the worker clock on `TransientState::time_seconds` (passing fixed `dt` directly on non-final steps instead of subtracting a second schedule clock), **explicitly block all Live edits during transient runs** (`Run::can_edit_sources()` returns `false` and `Run::queue_source()` rejects rather than `Runner::Transient` silently dropping edits), and verify pause/resume, Stop/fresh restart, and bounded 1,024-sample Live rolling history on transient state.
+### 1. Live transient RC runs
 - **Public Live RC:** Lift the `Mode::Live` transient restriction, review Live pacing and default timestep ergonomics on `examples/rc-charge.crtm`, and verify numerical timestep, pacing, and UI refresh remain independent.
 
 ### 2. `.crtm` compatibility audit and extensible schema

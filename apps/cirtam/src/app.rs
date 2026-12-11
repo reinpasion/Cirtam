@@ -243,7 +243,10 @@ impl Editor {
             Ok(run) => {
                 self.clear_interaction();
                 self.notice.clear();
-                self.trace = simulation_ui::TraceSelection::default();
+                self.trace = simulation_ui::TraceSelection::for_circuit(
+                    &self.circuit,
+                    run.snapshot.analysis,
+                );
                 if self
                     .last_solve
                     .is_some_and(|(analysis, _)| analysis != run.snapshot.analysis)
@@ -3787,5 +3790,101 @@ mod interaction_tests {
         assert!(shows_text(&dc_output, "DC operating-point samples"));
         assert!(shows_text(&dc_output, "Voltage"));
         assert!(shows_text(&dc_output, "Current"));
+    }
+
+    #[test]
+    fn saved_rc_example_defaults_to_capacitor_and_inspects_one_ms_readings_on_hover() {
+        let ctx = egui::Context::default();
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: rc.clone(),
+            saved: rc,
+            dynamic_search: true,
+            sampling: Settings {
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 2.5e-3,
+                save_from: 0.0,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let initial_output = frame(&mut editor, &ctx, vec![]);
+
+        assert!(shows_text(&initial_output, "Transient samples"));
+        assert!(shows_text(&initial_output, "C1"));
+        assert!(shows_text(
+            &initial_output,
+            "Hover over the plot to inspect a sample."
+        ));
+
+        let trace_points: Vec<egui::Pos2> = initial_output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Path(path)
+                    if path.points.len() == 3 && (path.stroke.width - 1.6).abs() < 0.01 =>
+                {
+                    Some(path.points.clone())
+                }
+                _ => None,
+            })
+            .expect("plotted transient RC line");
+
+        let one_ms_hover = egui::pos2(
+            trace_points[0].x + 1.0,
+            (trace_points[0].y + trace_points[2].y) * 0.5,
+        );
+        let hover_voltage = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(one_ms_hover)],
+        );
+        assert!(shows_text(&hover_voltage, "At 1 ms: 909.090909 mV"));
+        assert!(editor.palette.is_none());
+
+        let _ = click_text(&mut editor, &ctx, "Current");
+        let hover_current = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(one_ms_hover)],
+        );
+        assert!(shows_text(&hover_current, "At 1 ms: 9.090909 mA"));
+
+        let combo_pos = hover_current
+            .shapes
+            .iter()
+            .rev()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "C1" => {
+                    Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                }
+                _ => None,
+            })
+            .expect("trace component selector");
+        let _ = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(combo_pos)],
+        );
+        let _ = frame(&mut editor, &ctx, vec![primary_button(combo_pos, true)]);
+        let _ = frame(&mut editor, &ctx, vec![primary_button(combo_pos, false)]);
+        let _ = click_text(&mut editor, &ctx, "Ground #4");
+        let _ = click_text(&mut editor, &ctx, "Current");
+        let ground_hover = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(one_ms_hover)],
+        );
+        assert!(shows_text(&ground_hover, "Ground #4"));
+        assert!(!shows_text(
+            &ground_hover,
+            "No retained samples for this reading."
+        ));
+        assert!(shows_text(&ground_hover, "At 1 ms: 0 V"));
     }
 }
