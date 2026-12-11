@@ -7,7 +7,7 @@ use crate::circuit::{Circuit, Kind};
 use crate::diagnostics::{Diagnostic, Location};
 use crate::solver::{self, Solution};
 
-/// Fixed timestep for a transient run, in seconds.
+/// Validated duration of a transient step, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransientConfig {
     timestep_seconds: f64,
@@ -76,13 +76,52 @@ impl TransientState {
             config.timestep_seconds
         };
         let next_time = self.time_seconds + clock_increment;
+        self.validate_next_time(next_time)?;
+        let next_roundoff = (next_time - self.time_seconds) - clock_increment;
+        self.step_backward_euler_inner(circuit, config, next_time, next_roundoff)
+    }
+
+    /// Solves at the exact target time and starts a new clock segment there.
+    /// The step duration includes any roundoff carried from previous fixed steps.
+    /// A failed step leaves the state unchanged.
+    pub fn step_backward_euler_to(
+        &mut self,
+        circuit: &Circuit,
+        target_time: f64,
+    ) -> Result<Solution, Vec<Diagnostic>> {
+        self.validate_next_time(target_time)?;
+        let elapsed = target_time - self.time_seconds;
+        let compensated = elapsed + self.time_roundoff;
+        let timestep = if self.time_seconds == self.last_step_time
+            && compensated.is_finite()
+            && compensated > 0.0
+        {
+            compensated
+        } else {
+            elapsed
+        };
+        let config = TransientConfig::new(timestep)
+            .map_err(|error| vec![Diagnostic::serious(None, error)])?;
+        self.step_backward_euler_inner(circuit, config, target_time, 0.0)
+    }
+
+    fn validate_next_time(&self, next_time: f64) -> Result<(), Vec<Diagnostic>> {
         if !next_time.is_finite() || next_time <= self.time_seconds {
             return Err(vec![Diagnostic::serious(
                 None,
                 "The next transient time must be finite and greater than the current time.",
             )]);
         }
+        Ok(())
+    }
 
+    fn step_backward_euler_inner(
+        &mut self,
+        circuit: &Circuit,
+        config: TransientConfig,
+        next_time: f64,
+        next_roundoff: f64,
+    ) -> Result<Solution, Vec<Diagnostic>> {
         let step = solver::TransientStep {
             state: self,
             config,
@@ -104,7 +143,7 @@ impl TransientState {
         }
         next_state.time_seconds = next_time;
         next_state.last_step_time = next_time;
-        next_state.time_roundoff = (next_time - self.time_seconds) - clock_increment;
+        next_state.time_roundoff = next_roundoff;
         *self = next_state;
         Ok(solution)
     }

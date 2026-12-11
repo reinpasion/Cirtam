@@ -51,7 +51,7 @@ With rotation 0, terminal 1 is two grid steps left of center and terminal 2
 is two steps right. Ground has only terminal 1. A wire is a pair of distinct
 points such as `[[0, 1], [2, 3]]`. Slanted segments are allowed. (This 1- and
 2-terminal layout applies to the current linear components; general N-terminal
-geometry is planned in the [post-0.1.0 roadmap](../docs/roadmap.md#candidate-010-scope-and-post-010-tracks)
+geometry is planned in the [roadmap for additional device types](../docs/roadmap.md#candidate-010-scope-and-post-010-tracks)
 before 3+ pin devices.)
 
 Version 2 adds a `connections` object with two arrays. Its `terminals`

@@ -274,16 +274,19 @@ pub struct Run {
 
 impl Run {
     pub fn start(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
-        let transient = transient_circuit(&circuit);
-        if transient && settings.mode == Mode::Live {
+        if settings.mode == Mode::Live && transient_circuit(&circuit) {
             return Err(
                 "Transient analysis requires Timed mode. Use Timed to simulate capacitors and \
                  step voltage sources."
                     .into(),
             );
         }
+        Self::start_unchecked(circuit, settings)
+    }
+
+    fn start_unchecked(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
         let schedule = Schedule::new(settings)?;
-        let analysis = if transient {
+        let analysis = if transient_circuit(&circuit) {
             Analysis::Transient
         } else {
             Analysis::Dc
@@ -356,10 +359,15 @@ impl Run {
     }
 
     pub fn can_edit_sources(&self) -> bool {
-        self.mode == Mode::Live && matches!(self.snapshot.state, State::Running | State::Paused)
+        self.mode == Mode::Live
+            && self.snapshot.analysis == Analysis::Dc
+            && matches!(self.snapshot.state, State::Running | State::Paused)
     }
 
     pub fn queue_source(&self, index: usize, value: f64) -> Result<(), String> {
+        if self.snapshot.analysis == Analysis::Transient {
+            return Err("Live source edits are not supported during transient runs.".into());
+        }
         if !self.can_edit_sources() {
             return Err("Source edits require an active Live run.".into());
         }
@@ -649,8 +657,17 @@ fn worker(
         if publisher.remaining().is_some_and(|wait| wait.is_zero()) {
             publisher.publish(&run.snapshot);
         }
-        let time = schedule.time(run.next);
-        if run.next > MAX_STEP || !time.is_finite() {
+        let final_time = schedule
+            .end
+            .filter(|&(last, _)| last == run.next)
+            .map(|(_, end)| end);
+        let planned_time = match &runner {
+            Runner::Dc { .. } => schedule.time(run.next),
+            Runner::Transient { state, .. } => {
+                final_time.unwrap_or(state.time_seconds + schedule.timestep)
+            }
+        };
+        if run.next > MAX_STEP || !planned_time.is_finite() {
             run.snapshot.state = State::Failed;
             run.snapshot.diagnostics = Arc::new(vec![Diagnostic::serious(
                 None,
@@ -660,7 +677,7 @@ fn worker(
             return;
         }
         if let Some(speed) = schedule.speed {
-            let wait = run.pacing_wait(time, speed, Instant::now());
+            let wait = run.pacing_wait(planned_time, speed, Instant::now());
             if !wait.is_zero() {
                 // A completed reading can become due for display before the next step.
                 let wait = publisher
@@ -678,8 +695,8 @@ fn worker(
                 continue;
             }
         }
-        let is_last = schedule.end.is_some_and(|(last, _)| last == run.next);
-        let (sample_circuit, sample_solution) = match &mut runner {
+        let is_last = final_time.is_some();
+        let (time, sample_circuit, sample_solution) = match &mut runner {
             Runner::Dc { circuit, cached } => {
                 for (index, value) in run.edits.drain() {
                     let part = &mut circuit.components[index];
@@ -700,7 +717,7 @@ fn worker(
                         }
                         Err(diagnostics) => {
                             run.snapshot.state = State::Failed;
-                            run.snapshot.failed_time = Some(time);
+                            run.snapshot.failed_time = Some(planned_time);
                             run.snapshot.diagnostics = Arc::new(diagnostics);
                             publisher.publish(&run.snapshot);
                             return;
@@ -708,25 +725,28 @@ fn worker(
                     }
                 }
                 let (circuit, solution) = cached.as_ref().expect("a successful DC solve");
-                (Arc::clone(circuit), Arc::clone(solution))
+                (planned_time, Arc::clone(circuit), Arc::clone(solution))
             }
             Runner::Transient { circuit, state } => {
                 run.edits.clear();
-                let timestep = time - state.time_seconds;
                 let started = Instant::now();
-                let result = TransientConfig::new(timestep)
-                    .map_err(|error| vec![Diagnostic::serious(None, error)])
-                    .and_then(|config| state.step_backward_euler(circuit, config));
+                let result = if let Some(end) = final_time {
+                    state.step_backward_euler_to(circuit, end)
+                } else {
+                    let config = TransientConfig::new(schedule.timestep)
+                        .expect("the schedule validates the timestep");
+                    state.step_backward_euler(circuit, config)
+                };
                 run.snapshot.solve_duration = Some(started.elapsed());
                 match result {
                     Ok(mut solution) => {
                         run.snapshot.diagnostics =
                             Arc::new(std::mem::take(&mut solution.diagnostics));
-                        (Arc::clone(circuit), Arc::new(solution))
+                        (state.time_seconds, Arc::clone(circuit), Arc::new(solution))
                     }
                     Err(diagnostics) => {
                         run.snapshot.state = State::Failed;
-                        run.snapshot.failed_time = Some(time);
+                        run.snapshot.failed_time = Some(planned_time);
                         run.snapshot.diagnostics = Arc::new(diagnostics);
                         publisher.publish(&run.snapshot);
                         return;
@@ -770,7 +790,7 @@ mod tests {
         while !done() {
             assert!(
                 Instant::now() < deadline,
-                "DC sampler did not reach the expected state"
+                "Sampler did not reach the expected state"
             );
             thread::sleep(Duration::from_millis(1));
         }
@@ -810,7 +830,11 @@ mod tests {
             assert!(Arc::ptr_eq(&sample.solution, &latest.solution));
         }
         assert_eq!(run.snapshot.analysis, Analysis::Dc);
-        assert!(run.queue_source(0, 12.0).is_err());
+        assert!(!run.can_edit_sources());
+        assert_eq!(
+            run.queue_source(0, 12.0).unwrap_err(),
+            "Source edits require an active Live run."
+        );
     }
 
     #[test]
@@ -905,11 +929,13 @@ mod tests {
         let mut run = Run::start(design.clone(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 0);
+        assert!(run.can_edit_sources());
         assert!(run.queue_source(1, 12.0).is_err());
         assert!(run.queue_source(0, f64::NAN).is_err());
         run.pause();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
         assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 0);
+        assert!(run.can_edit_sources());
         run.queue_source(0, 20.0).unwrap();
         run.poll();
         let paused = run.snapshot.latest.as_ref().unwrap();
@@ -942,6 +968,29 @@ mod tests {
             (0, 0.0, 10.0)
         );
         wait_until(|| Arc::strong_count(&old_mailbox) == 1);
+    }
+
+    #[test]
+    fn live_dc_current_source_edits_drive_the_next_sample() {
+        let circuit =
+            persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
+        let settings = Settings {
+            mode: Mode::Live,
+            timestep: 60.0,
+            ..Settings::default()
+        };
+        let mut run = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        run.queue_source(0, 4e-3).unwrap();
+        run.resume();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot.latest.as_ref().unwrap().step == 1
+        });
+        let sample = run.snapshot.latest.as_ref().unwrap();
+        assert_eq!(sample.circuit.components[0].value, 4e-3);
+        assert!((sample.solution.readings[1].current.unwrap() - 4e-3).abs() < 1e-12);
     }
 
     #[test]
@@ -1035,6 +1084,150 @@ mod tests {
     }
 
     #[test]
+    fn live_transient_pause_freezes_charge_and_resume_continues_it() {
+        let settings = Settings {
+            mode: Mode::Live,
+            timestep: 1e-3,
+            speed: 0.005, // 200 ms wall time per integration step.
+            ..Settings::default()
+        };
+        let mut run = Run::start_unchecked(rc_reference(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        let paused = run.snapshot.latest.clone().unwrap();
+        let capacitor_voltage = paused.solution.readings[2].voltage;
+        assert!(capacitor_voltage > 0.0);
+
+        thread::sleep(Duration::from_millis(250));
+        run.poll();
+        assert_eq!(run.snapshot.state, State::Paused);
+        let frozen = run.snapshot.latest.as_ref().unwrap();
+        assert_eq!((frozen.step, frozen.time), (paused.step, paused.time));
+        assert_eq!(frozen.solution.readings[2].voltage, capacitor_voltage);
+
+        run.resume();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot.latest.as_ref().unwrap().step > paused.step
+        });
+        let resumed = run
+            .snapshot
+            .history
+            .iter()
+            .find(|sample| sample.step == paused.step + 1)
+            .unwrap();
+        assert_eq!(resumed.time, resumed.step as f64 * settings.timestep);
+        assert!(resumed.time > paused.time);
+        assert!(
+            (resumed.solution.readings[2].voltage
+                - rc_voltage(capacitor_voltage, settings.timestep))
+            .abs()
+                < 1e-12
+        );
+    }
+
+    #[test]
+    fn live_transient_stop_and_restart_restores_zero_initial_charge() {
+        let circuit =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let settings = Settings {
+            mode: Mode::Live,
+            timestep: 1e-3,
+            speed: 0.01,
+            ..Settings::default()
+        };
+        let mut run = Run::start_unchecked(circuit.clone(), &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 2)
+        });
+        assert!(run.snapshot.latest.as_ref().unwrap().solution.readings[2].voltage > 1.0);
+        let old_mailbox = Arc::clone(&run.mailbox);
+        drop(run);
+        wait_until(|| Arc::strong_count(&old_mailbox) == 1);
+
+        let mut fresh = Run::start_unchecked(circuit, &settings).unwrap();
+        await_snapshot(&mut fresh, |snapshot| snapshot.latest.is_some());
+        let first = fresh.snapshot.history.front().unwrap();
+        assert_eq!((first.step, first.time), (1, 1e-3));
+        assert!((first.solution.readings[2].voltage - 10.0 / 11.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn live_transient_history_rolls_while_the_clock_and_charge_keep_advancing() {
+        let mut circuit = rc_reference();
+        // Keep charging measurably throughout a long, unpaced run.
+        circuit.components[2].value = 1.0;
+        let settings = Settings {
+            mode: Mode::Live,
+            timestep: 0.1e-3,
+            unlimited: true,
+            ..Settings::default()
+        };
+        let mut run = Run::start_unchecked(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 1500)
+        });
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        let history = &run.snapshot.history;
+        assert_eq!(history.len(), 1024);
+        assert!(history.front().unwrap().step > 1);
+        assert_eq!(
+            history.back().unwrap().step,
+            run.snapshot.latest.as_ref().unwrap().step
+        );
+        let ratio = settings.timestep / 1000.0;
+        let mut previous: Option<&TraceSample> = None;
+        for sample in history {
+            assert_eq!(sample.time, sample.step as f64 * settings.timestep);
+            let voltage = sample.solution.readings[2].voltage;
+            if let Some(prior) = previous {
+                assert_eq!(sample.step, prior.step + 1);
+                assert!(sample.time > prior.time);
+                let prior_voltage = prior.solution.readings[2].voltage;
+                assert!(voltage > prior_voltage);
+                assert!((voltage - (prior_voltage + ratio * 10.0) / (1.0 + ratio)).abs() < 1e-12);
+            }
+            previous = Some(sample);
+        }
+        let first = history.front().unwrap();
+        let expected = -10.0 * (-(first.step as f64) * ratio.ln_1p()).exp_m1();
+        assert!((first.solution.readings[2].voltage - expected).abs() < 1e-9);
+    }
+
+    #[test]
+    fn transient_runs_reject_live_edits_even_for_dc_sources() {
+        let mut circuit = rc_reference();
+        circuit.components[0].kind = Kind::Voltage;
+        circuit.components[0].value = 10.0;
+        circuit.components[0].step = None;
+        for mode in [Mode::Timed, Mode::Live] {
+            let settings = Settings {
+                mode,
+                ..Settings::default()
+            };
+            let mut run = Run::start_unchecked(circuit.clone(), &settings).unwrap();
+            assert_eq!(run.snapshot.analysis, Analysis::Transient);
+            assert!(!run.can_edit_sources());
+            assert_eq!(
+                run.queue_source(0, 5.0).unwrap_err(),
+                "Live source edits are not supported during transient runs."
+            );
+            await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
+            assert_eq!(
+                run.snapshot.latest.as_ref().unwrap().solution.readings[0].voltage,
+                10.0
+            );
+        }
+    }
+
+    #[test]
     fn timed_transient_rc_samples_the_backward_euler_response() {
         let settings = Settings {
             timestep: 1e-3,
@@ -1096,16 +1289,26 @@ mod tests {
 
             assert_eq!(run.snapshot.analysis, Analysis::Transient);
             assert_eq!(run.snapshot.history.len(), steps);
+            let config = TransientConfig::new(timestep).unwrap();
             let mut previous_time = 0.0;
             let mut expected_cap = 0.0;
             for (index, sample) in run.snapshot.history.iter().enumerate() {
                 let step = index + 1;
                 let time = (step as f64 * timestep).min(1.0);
                 let source = 10.0 * (time / transition).min(1.0);
-                expected_cap = rc_voltage_with_source(expected_cap, source, time - previous_time);
+                let duration = if step == steps {
+                    1.0 - previous_time
+                } else {
+                    timestep
+                };
+                expected_cap = rc_voltage_with_source(expected_cap, source, duration);
                 assert_eq!((sample.step, sample.time), (step as u64, time));
-                let config = TransientConfig::new(time - state.time_seconds).unwrap();
-                let direct = state.step_backward_euler(&circuit, config).unwrap();
+                let direct = if step == steps {
+                    state.step_backward_euler_to(&circuit, 1.0)
+                } else {
+                    state.step_backward_euler(&circuit, config)
+                }
+                .unwrap();
                 assert_eq!(state.time_seconds, sample.time);
                 let readings = &sample.solution.readings;
                 assert_eq!(direct.readings[0].voltage, readings[0].voltage);

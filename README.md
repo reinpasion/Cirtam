@@ -50,6 +50,6 @@ cargo run --locked -p cirtam-core --bin cirtam-inspect -- examples/divider.crtm
 
 ## Version
 
-**0.0.16**
+**0.0.17**
 
 See the [version history](docs/version.md) for previous updates.

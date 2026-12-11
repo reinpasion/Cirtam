@@ -201,6 +201,109 @@ fn fixed_decimal_core_steps_reach_the_ramp_endpoint() {
 }
 
 #[test]
+fn exact_target_steps_use_the_remaining_duration_and_reset_roundoff() {
+    for (timestep, fixed_steps, target, remaining) in [
+        (0.3, 3, 1.0, 0.100_000_000_000_000_03),
+        (1e-3, 2, 2.5e-3, 0.5e-3),
+        (1.0, 0, 0.5, 0.5),
+    ] {
+        let circuit = series_rc(target);
+        let mut state = TransientState::initial(&circuit);
+        let config = TransientConfig::new(timestep).unwrap();
+        for _ in 0..fixed_steps {
+            state.step_backward_euler(&circuit, config).unwrap();
+        }
+        let previous = state.capacitor_voltage(1).unwrap();
+        let mut reference = TransientState::initial(&circuit);
+        reference.time_seconds = state.time_seconds;
+        reference.commit_capacitor_voltage(1, previous).unwrap();
+        let expected = reference
+            .step_backward_euler(&circuit, TransientConfig::new(remaining).unwrap())
+            .unwrap();
+
+        let solution = state.step_backward_euler_to(&circuit, target).unwrap();
+        assert_eq!(state.time_seconds, target);
+        assert_eq!(solution.readings[0].voltage, 10.0);
+        assert_eq!(solution.readings[1].voltage, expected.readings[1].voltage);
+        assert_eq!(solution.readings[1].current, expected.readings[1].current);
+        let ratio = remaining / (1000.0 * 10e-6);
+        let expected_voltage = (previous + ratio * 10.0) / (1.0 + ratio);
+        assert!((solution.readings[1].voltage - expected_voltage).abs() < 1e-12);
+
+        // A fixed step from zero reaches the same clock with zero roundoff.
+        let mut reanchored = TransientState::initial(&circuit);
+        reanchored
+            .step_backward_euler(&circuit, TransientConfig::new(target).unwrap())
+            .unwrap();
+        reanchored
+            .commit_capacitor_voltage(1, solution.readings[1].voltage)
+            .unwrap();
+        assert_eq!(state, reanchored);
+    }
+}
+
+#[test]
+fn exact_target_ignores_roundoff_after_the_public_clock_is_reset() {
+    let circuit = series_rc(0.0);
+    let mut state = TransientState::initial(&circuit);
+    let config = TransientConfig::new(0.3).unwrap();
+    for _ in 0..3 {
+        state.step_backward_euler(&circuit, config).unwrap();
+    }
+    state.time_seconds = 0.0;
+    state.commit_capacitor_voltage(1, 0.0).unwrap();
+    let mut reference = TransientState::initial(&circuit);
+    let expected = reference
+        .step_backward_euler(&circuit, TransientConfig::new(1e-3).unwrap())
+        .unwrap();
+    let solution = state.step_backward_euler_to(&circuit, 1e-3).unwrap();
+    assert_eq!(solution.readings[1].voltage, expected.readings[1].voltage);
+    assert_eq!(solution.readings[1].current, expected.readings[1].current);
+    assert_eq!(state, reference);
+}
+
+#[test]
+fn exact_target_step_failures_preserve_the_entire_state() {
+    let mut circuit = series_rc(0.0);
+    let mut state = TransientState::initial(&circuit);
+    let config = TransientConfig::new(0.3).unwrap();
+    for _ in 0..3 {
+        state.step_backward_euler(&circuit, config).unwrap();
+    }
+    let before = state.clone();
+    for target in [0.5, state.time_seconds, f64::NAN, f64::INFINITY] {
+        let diagnostics = state.step_backward_euler_to(&circuit, target).unwrap_err();
+        assert_eq!(diagnostics[0].severity, Severity::Serious);
+        assert!(diagnostics[0].message.contains("next transient time"));
+        assert_eq!(state, before);
+    }
+
+    circuit.components[2].value = f64::MIN_POSITIVE;
+    let diagnostics = state.step_backward_euler_to(&circuit, 1.0).unwrap_err();
+    assert_eq!(diagnostics[0].severity, Severity::Serious);
+    assert!(diagnostics[0].message.contains("singular"));
+    assert_eq!(state, before);
+
+    state.time_seconds = -f64::MAX;
+    let before = state.clone();
+    let diagnostics = state
+        .step_backward_euler_to(&circuit, f64::MAX)
+        .unwrap_err();
+    assert_eq!(diagnostics[0].severity, Severity::Serious);
+    assert!(diagnostics[0].message.contains("Timestep"));
+    assert_eq!(state, before);
+
+    state.time_seconds = 0.0;
+    let before = state.clone();
+    let diagnostics = state
+        .step_backward_euler_to(&series_rc(0.0), f64::from_bits(1))
+        .unwrap_err();
+    assert_eq!(diagnostics[0].severity, Severity::Serious);
+    assert!(diagnostics[0].message.contains("capacitor terms"));
+    assert_eq!(state, before);
+}
+
+#[test]
 fn first_step_samples_the_ramp_at_the_end_of_the_timestep() {
     for (initial, final_volts, expected) in [(0.0, 10.0, 5.0), (-f64::MAX, f64::MAX, 0.0)] {
         let mut circuit = series_rc(2e-3);

@@ -2,6 +2,12 @@
 
 Completed updates are listed newest first.
 
+## 0.0.17 — Live transient worker prep
+
+- Timed transient runs now take fixed Backward Euler steps and solve the final step at the exact requested end time. The transient solver clock supplies sample times and controls retention.
+- Transient runs explicitly reject queued source edits. Public Live runs continue to support DC circuits and direct transient circuits to Timed mode.
+- Verified the Live transient worker behind the public mode gate, including pause and resume, a fresh capacitor state on restart, and clock and charge continuity through the 1,024-sample rolling window.
+
 ## 0.0.16 — Saved RC example and trace inspection
 
 - Added [examples/rc-charge.crtm](../examples/rc-charge.crtm), a `.crtm` v2 saved reference RC circuit (`1 kΩ`, `10 µF`, `0 → 10 V` instantaneous step), verified to round-trip cleanly and solve to approximately `0.909091 V` and `+9.090909 mA` at `1 ms`.
@@ -29,7 +35,7 @@ Completed updates are listed newest first.
 - Connected Timed runs to the core Backward Euler solver when the circuit contains a capacitor or step voltage source. Each run creates one transient state at `t = 0` in the worker, publishes its first reading after the first integration step, and reuses the committed capacitor voltages for every later step. DC-only Timed runs keep the existing DC path.
 - Timed transient runs use the configured timestep, shorten the final step to land exactly on the end time, and pass that actual final duration to the core for both capacitor integration and step-source evaluation. A zero end time completes without stepping or publishing a solved sample.
 - `Save results from` now controls only retained history. Every transient step from zero is still integrated, so a later save window does not change the final reading. Resistor power-rating violations are distinct from failed solves: a solved step that exceeds a resistor's rating returns its readings with a serious diagnostic at that resistor, commits the new time and capacitor state, and lets Timed runs continue to completion; a failed step returns an error, leaves the state unchanged, and publishes its diagnostics and attempted time without becoming a successful sample.
-- Status and component reading views identify transient results instead of calling them DC. Live runs remain DC-only and direct circuits containing capacitors or step voltage sources to Timed mode, and DC-only requests (including `cirtam-inspect`) explain that those components require transient analysis in Timed mode. The DC operating-point plot stays hidden during transient runs while transient sample history continues to be recorded; transient voltage plotting remains scheduled for 0.0.15, transient current plotting for 0.0.16, and Live transient runs for 0.0.17. The `.crtm` format is unchanged.
+- Status and component reading views identify transient results instead of calling them DC. Live runs remain DC-only and direct circuits containing capacitors or step voltage sources to Timed mode, and DC-only requests (including `cirtam-inspect`) explain that those components require transient analysis in Timed mode. The DC operating-point plot stays hidden during transient runs while transient sample history continues to be recorded. The `.crtm` format is unchanged.
 - Verified the 1 kΩ, 10 µF reference circuit with a 1 ms timestep and 2.5 ms end time. Samples at 1, 2, and 2.5 ms use 1, 1, and 0.5 ms steps; the final capacitor voltage is 2.129083 V. Repeating with `Save results from` at 1.5 ms retains samples at 2 and 2.5 ms and produces the same final readings. With a 75 mW resistor rating, step 1 (1 ms) dissipates 82.644628 mW, returns valid readings with a serious diagnostic at the resistor, and commits state; step 2 (2 ms) dissipates 68.301346 mW, advances using step 1's capacitor history, clears the diagnostic, and completes in Timed mode.
 
 ## 0.0.12 — RC timestep accuracy and numerical-failure checks
