@@ -8,8 +8,8 @@ uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
 capacitor. Cirtam 0.0.15 plots retained Timed transient samples, and Cirtam 0.0.16
 adds the saved RC example circuit (`examples/rc-charge.crtm`), smart default
 trace selection with Ground current handling, transient current verification,
-and hover sample readout. Live transient runs remain planned in the
-[roadmap](../docs/roadmap.md).
+and hover sample readout. Cirtam 0.0.18 also supports capacitors in desktop Live
+transient runs.
 
 ## Capacitance entry
 
@@ -32,11 +32,11 @@ terminal voltages are known, report their difference using the convention above.
 If opening the capacitor branch leaves a node voltage undetermined,
 report a floating-node diagnostic for the affected node.
 
-> Implementation status (0.0.16): DC-only solves (`solver::solve`, Live mode,
-> and `cirtam-inspect`) currently reject circuits containing capacitors and
-> direct users to Timed mode. Enabling capacitor DC operating-point solving
-> alongside explicit DC vs. Transient mode selection is scheduled in the
-> [explicit analysis mode milestone](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization).
+> **Implementation status (0.0.18).** DC-only solves through `solver::solve`
+> and `cirtam-inspect` still reject circuits containing capacitors. Desktop
+> Timed and Live runs select transient analysis for these circuits. Capacitor
+> DC operating-point solving is planned alongside explicit mode selection.
+> [Explicit analysis mode milestone](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization)
 
 ## First transient case
 
@@ -113,6 +113,14 @@ selection defaults to a relevant component (such as a capacitor in transient run
 disables Current on Ground, and provides a hover `(t, value)` readout snapped
 to the nearest retained sample. The reference run plots only its retained
 samples for both open and late save windows.
+
+## Live runs
+
+Live runs use the same zero-voltage initial state and fixed-step Backward Euler
+integration. They advance at a target speed or as fast as possible until
+stopped or until a step fails. Wall-clock pacing and plot refresh are independent
+of the integration timestep. The plot keeps the latest 1,024 samples. Source
+edits during a run are available only in Live DC analysis.
 
 ## Reference circuit
 

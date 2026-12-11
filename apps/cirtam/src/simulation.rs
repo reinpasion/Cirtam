@@ -53,7 +53,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             mode: Mode::Timed,
-            timestep: 0.1,
+            timestep: 1e-3,
             end: 1.0,
             save_from: 0.0,
             speed: 1.0,
@@ -274,17 +274,6 @@ pub struct Run {
 
 impl Run {
     pub fn start(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
-        if settings.mode == Mode::Live && transient_circuit(&circuit) {
-            return Err(
-                "Transient analysis requires Timed mode. Use Timed to simulate capacitors and \
-                 step voltage sources."
-                    .into(),
-            );
-        }
-        Self::start_unchecked(circuit, settings)
-    }
-
-    fn start_unchecked(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
         let schedule = Schedule::new(settings)?;
         let analysis = if transient_circuit(&circuit) {
             Analysis::Transient
@@ -839,7 +828,12 @@ mod tests {
 
     #[test]
     fn decimal_grid_alignment_and_invalid_settings() {
+        assert_eq!(
+            Schedule::new(&Settings::default()).unwrap().end,
+            Some((1000, 1.0))
+        );
         let mut settings = Settings {
+            timestep: 0.1,
             end: 0.3,
             save_from: 0.3,
             ..Settings::default()
@@ -1091,7 +1085,7 @@ mod tests {
             speed: 0.005, // 200 ms wall time per integration step.
             ..Settings::default()
         };
-        let mut run = Run::start_unchecked(rc_reference(), &settings).unwrap();
+        let mut run = Run::start(rc_reference(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         run.pause();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
@@ -1136,7 +1130,7 @@ mod tests {
             speed: 0.01,
             ..Settings::default()
         };
-        let mut run = Run::start_unchecked(circuit.clone(), &settings).unwrap();
+        let mut run = Run::start(circuit.clone(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .latest
@@ -1148,7 +1142,7 @@ mod tests {
         drop(run);
         wait_until(|| Arc::strong_count(&old_mailbox) == 1);
 
-        let mut fresh = Run::start_unchecked(circuit, &settings).unwrap();
+        let mut fresh = Run::start(circuit, &settings).unwrap();
         await_snapshot(&mut fresh, |snapshot| snapshot.latest.is_some());
         let first = fresh.snapshot.history.front().unwrap();
         assert_eq!((first.step, first.time), (1, 1e-3));
@@ -1166,7 +1160,7 @@ mod tests {
             unlimited: true,
             ..Settings::default()
         };
-        let mut run = Run::start_unchecked(circuit, &settings).unwrap();
+        let mut run = Run::start(circuit, &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .latest
@@ -1212,7 +1206,7 @@ mod tests {
                 mode,
                 ..Settings::default()
             };
-            let mut run = Run::start_unchecked(circuit.clone(), &settings).unwrap();
+            let mut run = Run::start(circuit.clone(), &settings).unwrap();
             assert_eq!(run.snapshot.analysis, Analysis::Transient);
             assert!(!run.can_edit_sources());
             assert_eq!(
@@ -1791,32 +1785,92 @@ mod tests {
     }
 
     #[test]
-    fn live_transient_circuits_ask_the_user_to_use_timed_mode() {
-        let live = Settings {
+    fn live_rc_readings_are_identical_with_and_without_pacing() {
+        let circuit =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let settings = Settings {
             mode: Mode::Live,
-            timestep: 1e-3,
             ..Settings::default()
         };
-        let error = Run::start(rc_reference(), &live).err().unwrap();
-        assert!(error.contains("Timed mode"), "{error}");
-        assert!(error.contains("capacitors"), "{error}");
-        assert!(error.contains("step voltage sources"), "{error}");
+        assert_eq!(settings.timestep, 1e-3);
+        let mut unpaced = Run::start(
+            circuit.clone(),
+            &Settings {
+                unlimited: true,
+                ..settings
+            },
+        )
+        .unwrap();
+        await_snapshot(&mut unpaced, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 10)
+        });
+        assert_eq!(unpaced.snapshot.state, State::Running);
+        assert_eq!(unpaced.snapshot.analysis, Analysis::Transient);
+        // The worker may have rolled its history before the first UI poll.
+        let reference = unpaced
+            .snapshot
+            .history
+            .iter()
+            .find(|sample| sample.step >= 10)
+            .unwrap()
+            .clone();
+        drop(unpaced);
 
-        let mut cap_only = divider();
-        cap_only.components[1].kind = Kind::Capacitor;
-        cap_only.components[1].value = 10e-6;
-        cap_only.components[1].ratings = Default::default();
-        cap_only.components[1].actual_ohms = None;
-        let cap_error = Run::start(cap_only, &live).err().unwrap();
-        assert!(cap_error.contains("Timed mode"), "{cap_error}");
-        assert!(cap_error.contains("capacitors"), "{cap_error}");
+        let mut paced = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut paced, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= reference.step)
+        });
+        assert_eq!(paced.snapshot.state, State::Running);
+        assert_eq!(paced.snapshot.analysis, Analysis::Transient);
+        let at_time_constant = &paced.snapshot.history[9];
+        assert_eq!((at_time_constant.step, at_time_constant.time), (10, 10e-3));
+        let expected = 10.0 * (1.0 - (1.0_f64 / 1.1).powi(10));
+        assert!((at_time_constant.solution.readings[2].voltage - expected).abs() < 1e-12);
+        let matching = paced
+            .snapshot
+            .history
+            .iter()
+            .find(|sample| sample.step == reference.step)
+            .unwrap();
+        let a = &matching.solution.readings[2];
+        let b = &reference.solution.readings[2];
+        assert_eq!(matching.time.to_bits(), reference.time.to_bits());
+        assert_eq!(a.voltage.to_bits(), b.voltage.to_bits());
+        assert_eq!(a.current.unwrap().to_bits(), b.current.unwrap().to_bits());
+    }
 
-        let mut step_only = divider();
-        step_only.components[0].kind = Kind::StepVoltage;
-        step_only.components[0].value = 0.0;
-        step_only.components[0].step = Some(Default::default());
-        let step_error = Run::start(step_only, &live).err().unwrap();
-        assert!(step_error.contains("Timed mode"), "{step_error}");
-        assert!(step_error.contains("step voltage sources"), "{step_error}");
+    #[test]
+    fn slow_live_rc_publishes_before_the_next_pacing_deadline() {
+        let circuit =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let settings = Settings {
+            mode: Mode::Live,
+            speed: 0.005, // 200 ms between integration steps.
+            ..Settings::default()
+        };
+        let started = Instant::now();
+        let mut run = Run::start(circuit, &settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 1);
+        assert!(started.elapsed() < REFRESH * 4);
+
+        // Resume publishes Running before solving the next step, so its sample
+        // has to wait for the refresh deadline while the worker is pacing.
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        let paused_step = run.snapshot.latest.as_ref().unwrap().step;
+        let resumed = Instant::now();
+        run.resume();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot.latest.as_ref().unwrap().step > paused_step
+        });
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, paused_step + 1);
+        assert!(resumed.elapsed() < REFRESH * 4);
     }
 }

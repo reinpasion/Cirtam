@@ -6,28 +6,26 @@ This roadmap is a direction for incremental work, not a promise that every item 
 
 ## Versioning
 
-- **Shipped sequence (`0.0.1`–`0.0.17`):** Small incremental releases incrementing the patch number by one.
+- **Shipped sequence (`0.0.1`–`0.0.18`):** Small incremental releases incrementing the patch number by one.
 - **Candidate `0.1.0` (Linear Circuits Desktop):** Complete introductory linear DC, transient, and AC desktop simulator.
 - **Post-`0.1.0` tracks (`0.2.0`+ toward `1.0.0`):** Independent capability tracks (Nonlinear Electronics, Digital Logic, Power & Magnetics), keeping small `0.x.y` incremental releases along each track.
 - **Future version numbers live here only:** Outside this file, reference upcoming milestones by name rather than by speculative version numbers. Assign the next `0.x.y` number only when a milestone becomes the **Next release**.
 - **File formats vs. app versions:** Keep `.crtm` format versions (`v1`, `v2`, `v3`) decoupled from app version numbers (`0.0.x`, `0.1.0`, `1.0.0`).
 - **Release readiness:** Keep Cargo package versions, the user-facing version, and [version history](version.md) aligned. Keep unfinished features out of releases until behavior is defined, reviewed, checked, and saved-file compatibility is verified.
 
-## Shipped (`0.0.1`–`0.0.17`)
+## Shipped (`0.0.1`–`0.0.18`)
 
-Cirtam currently provides a native desktop editor, `.crtm` v1/v2 persistence, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, fixed-step Backward Euler transient solving in Timed mode with exact end times, bounded full-span Timed history (4,096-sample thinning via an incremental mailbox), single-trace transient plotting with smart default component selection, Ground current handling, hover `(t, value)` inspection, and the saved RC reference example (`examples/rc-charge.crtm`). Current limits: Live mode and `cirtam-inspect` remain DC-only, and solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for details on `0.0.1`–`0.0.17`.
+Cirtam currently provides a native desktop editor, `.crtm` v1/v2 persistence, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
 
-## Next release (`0.0.18` — Public Live RC)
-
-Lift the `Mode::Live` transient restriction and review Live pacing and default timestep ergonomics on `examples/rc-charge.crtm`. Verify that numerical timestep, pacing, and UI refresh remain independent.
-
-## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
-
-Each milestone below should ship as small, reviewable releases; assign version numbers as each becomes next.
+## Next release (`0.0.19`)
 
 ### 2. `.crtm` compatibility audit and extensible schema
 - Audit `.crtm` v1 compatibility (legacy coordinate-based files, without tying naming to app versions).
 - Replace unbounded flat optional fields on `Component` (`ratings`, `actual_ohms`, `step`, …) with an extensible tagged parameter schema (or `.crtm` v3) so older readers report an actionable upgrade error instead of raw JSON errors, before adding inductors and sinusoidal sources.
+
+## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
+
+Each milestone below should ship as small, reviewable releases. Assign version numbers as each becomes next.
 
 ### 3. Explicit analysis mode and transient initialization
 - **Explicit DC vs. Transient mode + capacitor DC parity:** Replace component-driven auto-routing with explicit analysis selection (`DC operating point` vs. `Transient`), and implement capacitor DC open-circuit solving per [spec/capacitor.md](../spec/capacitor.md) including `cirtam-inspect` parity.

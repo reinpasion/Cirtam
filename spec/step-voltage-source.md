@@ -71,13 +71,13 @@ including a shortened final step at the requested end time. `Save results from`
 controls retained history only; every step from zero is integrated. A zero end
 time completes without a solved sample.
 
-Live runs remain DC-only. Starting Live for a circuit containing a step voltage
-source reports that transient analysis requires Timed mode, and DC-only solves
-(including `cirtam-inspect`) report a serious diagnostic pointing to Timed mode
-in the desktop app. Since 0.0.15, Timed transient runs plot retained samples
-with direct sample-to-sample segments, and Timed history thins to at most
-4,096 samples while keeping the final step. Live transient runs remain
-scheduled for a later release.
+Since 0.0.18, desktop Live runs also integrate step voltage sources with
+Backward Euler. They support a target speed or unpaced operation, and source
+values are fixed for the duration of the transient run. Both modes plot
+retained samples with direct sample-to-sample segments. Timed history thins to
+at most 4,096 samples and keeps the final step. Live history keeps the latest
+1,024 samples. DC-only solves, including `cirtam-inspect`, still reject step
+voltage sources and direct users to the desktop app.
 
 ## Capacitor reference case
 

@@ -2,6 +2,12 @@
 
 Completed updates are listed newest first.
 
+## 0.0.18 — Public Live transient runs
+
+- Desktop Live runs now use Backward Euler for circuits containing capacitors or step voltage sources. They support paced and unpaced operation, pause and resume, and a rolling 1,024-sample transient trace. Run-local source edits remain available only in Live DC runs.
+- The default timestep is 1 ms. The Settings controls for timestep and target speed display small values and scale drag sensitivity to the current value.
+- Verified bit-identical capacitor voltage and current at the same step in paced and unpaced Live runs on the saved RC example. Slow runs publish samples independently of the wall-clock wait before the next step.
+
 ## 0.0.17 — Live transient worker prep
 
 - Timed transient runs now take fixed Backward Euler steps and solve the final step at the exact requested end time. The transient solver clock supplies sample times and controls retention.

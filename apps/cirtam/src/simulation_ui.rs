@@ -2,17 +2,27 @@ use crate::simulation::{Analysis, Settings, Snapshot};
 use cirtam_core::circuit::{Circuit, Kind};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Stroke, StrokeKind};
 
+fn settings_drag<'a>(value: &'a mut f64, suffix: &str) -> egui::DragValue<'a> {
+    let speed = (value.abs() * 0.05).max(1e-6);
+    egui::DragValue::new(value)
+        .speed(speed)
+        .max_decimals(12)
+        .custom_formatter(|value, decimals| {
+            if value != 0.0 && value.abs() < 1e-6 {
+                format!("{value:e}")
+            } else {
+                egui::emath::format_with_decimals_in_range(value, decimals)
+            }
+        })
+        .suffix(suffix)
+}
+
 pub fn settings(ui: &mut egui::Ui, settings: &mut Settings) {
     egui::Grid::new("simulation-settings")
         .num_columns(2)
         .show(ui, |ui| {
             ui.label("Timestep");
-            ui.add(
-                egui::DragValue::new(&mut settings.timestep)
-                    .speed(0.01)
-                    .max_decimals(12)
-                    .suffix(" s"),
-            );
+            ui.add(settings_drag(&mut settings.timestep, " s"));
             ui.end_row();
             ui.label("Live pacing");
             ui.checkbox(&mut settings.unlimited, "As fast as possible");
@@ -20,9 +30,7 @@ pub fn settings(ui: &mut egui::Ui, settings: &mut Settings) {
             ui.label("Target speed");
             ui.add_enabled(
                 !settings.unlimited,
-                egui::DragValue::new(&mut settings.speed)
-                    .speed(0.1)
-                    .suffix(" simulated s per real s"),
+                settings_drag(&mut settings.speed, " simulated s per real s"),
             );
             ui.end_row();
         });
@@ -361,6 +369,32 @@ impl TraceSelection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_preserve_small_timestep_and_speed_values() {
+        for (timestep, speed) in [(1e-6, 0.005), (1e-3, 0.01), (0.1, 1.0), (1e-13, 1e-13)] {
+            let ctx = egui::Context::default();
+            let mut sampling = Settings {
+                timestep,
+                speed,
+                ..Settings::default()
+            };
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| settings(ui, &mut sampling));
+            });
+            for (value, suffix) in [(timestep, " s"), (speed, " simulated s per real s")] {
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text)
+                        if text.galley.job.text.strip_suffix(suffix)
+                            .and_then(|number| number.parse::<f64>().ok()) == Some(value))
+                    }),
+                    "missing {value}{suffix}"
+                );
+            }
+            assert_eq!((sampling.timestep, sampling.speed), (timestep, speed));
+        }
+    }
 
     #[test]
     fn plot_holds_previous_value_until_the_next_sample() {

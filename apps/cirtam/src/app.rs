@@ -1671,6 +1671,8 @@ mod interaction_tests {
         let before = sample_ui_frame(&mut editor, &ctx);
         assert!(shows_text(&before, "V1 · 10 V"));
         assert!(shows_text(&before, "Waiting for a DC reading."));
+        assert!(shows_text(&before, "Live source value"));
+        assert!(shows_text(&before, "Queue for next step"));
 
         wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
         for (value, expected_state) in [(20.0, State::Running), (f64::MAX, State::Failed)] {
@@ -1704,6 +1706,60 @@ mod interaction_tests {
         let design = sample_ui_frame(&mut editor, &ctx);
         assert!(shows_text(&design, "V1 · 10 V"));
         assert!(!shows_text(&design, "V1 · 20 V"));
+    }
+
+    #[test]
+    fn live_dc_current_source_details_queue_a_run_local_edit() {
+        let ctx = egui::Context::default();
+        let circuit =
+            persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: circuit.clone(),
+            saved: circuit,
+            sampling: Settings {
+                mode: simulation::Mode::Live,
+                timestep: 60.0,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
+        let Simulation::Active(run) = &mut editor.simulation else {
+            panic!("expected active Live run");
+        };
+        run.pause();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Paused);
+        editor.open_details(0, false);
+        editor.details.as_mut().unwrap().value = "4m".into();
+        let details = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&details, "Live source value"));
+        let queue = text_rect(&details, "Queue for next step").center();
+        for pressed in [true, false] {
+            sample_ui_pass(
+                &mut editor,
+                &ctx,
+                vec![
+                    egui::Event::PointerMoved(queue),
+                    primary_button(queue, pressed),
+                ],
+            );
+        }
+        assert_eq!(
+            editor.notice,
+            "Live source edit queued.",
+            "{:?}",
+            editor.details.as_ref().unwrap().error
+        );
+        editor.run();
+        wait_for_run(&mut editor, |run| {
+            run.snapshot.latest.as_ref().unwrap().step == 1
+        });
+        assert_eq!(
+            editor.latest_sample().unwrap().circuit.components[0].value,
+            4e-3
+        );
+        assert_eq!(editor.circuit.components[0].value, 2e-3);
     }
 
     #[test]
@@ -2022,8 +2078,10 @@ mod interaction_tests {
     #[test]
     fn canvas_typing_opens_filtered_search_without_clicking() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         editor.view.request_focus = false;
         frame(&mut editor, &ctx, vec![]);
         let hover = frame(
@@ -2109,8 +2167,10 @@ mod interaction_tests {
     fn dynamic_search_setting_controls_wire_shortcut_and_search() {
         let ctx = egui::Context::default();
         let center = egui::pos2(500.0, 350.0);
-        let mut editor = Editor::default();
-        editor.dynamic_search = false;
+        let mut editor = Editor {
+            dynamic_search: false,
+            ..Editor::default()
+        };
         frame(&mut editor, &ctx, vec![]);
         frame(
             &mut editor,
@@ -2140,8 +2200,10 @@ mod interaction_tests {
     fn dynamic_search_is_blocked_for_selection_and_placement_until_cancelled() {
         let ctx = egui::Context::default();
         let center = egui::pos2(500.0, 350.0);
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         wiring::add_component(
             &mut editor.circuit,
             Component::new(Kind::Resistor, Point(0, 0)),
@@ -2191,8 +2253,10 @@ mod interaction_tests {
     #[test]
     fn rotate_keeps_priority_over_dynamic_search_for_selected_component() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         wiring::add_component(
             &mut editor.circuit,
             Component::new(Kind::Resistor, Point(0, 0)),
@@ -2212,8 +2276,10 @@ mod interaction_tests {
         assert_eq!(editor.circuit.components[0].rotation, 1);
         assert!(editor.palette.is_none());
         let off_ctx = egui::Context::default();
-        let mut off = Editor::default();
-        off.dynamic_search = false;
+        let mut off = Editor {
+            dynamic_search: false,
+            ..Editor::default()
+        };
         wiring::add_component(
             &mut off.circuit,
             Component::new(Kind::Resistor, Point(0, 0)),
@@ -2286,8 +2352,10 @@ mod interaction_tests {
     #[test]
     fn edit_menu_rotate_and_mirror_work_while_dynamic_search_is_enabled() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         wiring::add_component(
             &mut editor.circuit,
             Component::new(Kind::Resistor, Point(0, 0)),
@@ -2312,8 +2380,10 @@ mod interaction_tests {
     #[test]
     fn canvas_typing_respects_panel_boundaries_and_text_focus() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         let canvas = egui::pos2(500.0, 350.0);
         let output = frame(&mut editor, &ctx, vec![]);
         for outside in [
@@ -2356,8 +2426,10 @@ mod interaction_tests {
     #[test]
     fn canvas_search_yields_to_unsaved_dialog() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         frame(&mut editor, &ctx, vec![]);
         let output = frame(
             &mut editor,
@@ -2379,8 +2451,10 @@ mod interaction_tests {
     #[test]
     fn canvas_search_stays_inside_edges_and_leaving_resets_it() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         frame(&mut editor, &ctx, vec![]);
         let canvas = ctx
             .read_response(editor.view.focus_id.unwrap())
@@ -2445,8 +2519,10 @@ mod interaction_tests {
     #[test]
     fn canvas_search_arrows_keep_selection_on_move_and_canvas_remains_interactive() {
         let ctx = egui::Context::default();
-        let mut editor = Editor::default();
-        editor.dynamic_search = true;
+        let mut editor = Editor {
+            dynamic_search: true,
+            ..Editor::default()
+        };
         frame(&mut editor, &ctx, vec![]);
         let center = ctx
             .read_response(editor.view.focus_id.unwrap())
@@ -2870,7 +2946,8 @@ mod interaction_tests {
             .chain((0..original.wires.len()).map(Item::Wire))
             .collect();
 
-        let cases: [(Transform, fn(Point) -> Point); 3] = [
+        type PointTransform = fn(Point) -> Point;
+        let cases: [(Transform, PointTransform); 3] = [
             (Transform::Rotate, |Point(x, y)| Point(4 - y, x - 1)),
             (Transform::MirrorHorizontal, |Point(x, y)| Point(5 - x, y)),
             (Transform::MirrorVertical, |Point(x, y)| Point(x, 2 - y)),
@@ -2963,10 +3040,12 @@ mod interaction_tests {
     fn transform_outside_the_grid_keeps_circuit_and_history() {
         use cirtam_core::circuit::Wire;
 
-        let mut editor = Editor::default();
-        editor.circuit = Circuit {
-            wires: vec![Wire(Point(99_998, 0), Point(99_998, 8))],
-            ..Circuit::default()
+        let mut editor = Editor {
+            circuit: Circuit {
+                wires: vec![Wire(Point(99_998, 0), Point(99_998, 8))],
+                ..Circuit::default()
+            },
+            ..Editor::default()
         };
         editor.circuit.make_connections_explicit();
         editor.selection.insert(Item::Wire(0));
@@ -3302,23 +3381,62 @@ mod interaction_tests {
     }
 
     #[test]
-    fn live_step_source_run_requires_timed_mode() {
-        let circuit = step_source_circuit();
-        let edited = circuit.clone();
-        let mut editor = Editor {
-            saved: circuit.clone(),
-            circuit,
-            sampling: Settings {
-                mode: simulation::Mode::Live,
-                ..Settings::default()
-            },
-            ..Editor::default()
-        };
+    fn live_rc_run_shows_transient_samples_and_supports_run_controls() {
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        for source_kind in [Kind::StepVoltage, Kind::Voltage] {
+            let ctx = egui::Context::default();
+            let mut circuit = rc.clone();
+            if source_kind == Kind::Voltage {
+                circuit.components[0].kind = source_kind;
+                circuit.components[0].value = 10.0;
+                circuit.components[0].step = None;
+            }
+            let mut editor = Editor {
+                saved: circuit.clone(),
+                circuit: circuit.clone(),
+                sampling: Settings {
+                    mode: simulation::Mode::Live,
+                    speed: 0.005,
+                    ..Settings::default()
+                },
+                ..Editor::default()
+            };
 
-        editor.run();
-        assert!(editor.design());
-        assert_eq!(editor.circuit, edited);
-        assert!(editor.notice.contains("Timed mode"), "{}", editor.notice);
+            click_text(&mut editor, &ctx, "Simulation");
+            click_text(&mut editor, &ctx, "Run");
+            assert!(editor.notice.is_empty(), "{}", editor.notice);
+            wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
+            let output = frame(&mut editor, &ctx, vec![]);
+            assert!(shows_text(&output, "Transient samples"));
+            assert!(shows_text(&output, "C1"));
+
+            editor.open_details(0, false);
+            let details = sample_ui_frame(&mut editor, &ctx);
+            assert!(shows_text(&details, "Transient power"));
+            assert!(!shows_text(&details, "Live source value"));
+            assert!(!shows_text(&details, "Queue for next step"));
+
+            click_text(&mut editor, &ctx, "Simulation");
+            click_text(&mut editor, &ctx, "Pause");
+            wait_for_run(&mut editor, |run| run.snapshot.state == State::Paused);
+            let paused_step = editor.latest_sample().unwrap().step;
+            assert!(shows_text(
+                &frame(&mut editor, &ctx, vec![]),
+                "Live · Paused"
+            ));
+
+            click_text(&mut editor, &ctx, "Simulation");
+            click_text(&mut editor, &ctx, "Resume");
+            wait_for_run(&mut editor, |run| {
+                run.snapshot.state == State::Running
+                    && run.snapshot.latest.as_ref().unwrap().step > paused_step
+            });
+            click_text(&mut editor, &ctx, "Simulation");
+            click_text(&mut editor, &ctx, "Stop");
+            assert!(editor.design());
+            assert!(editor.latest_sample().is_none());
+            assert_eq!(editor.circuit, circuit);
+        }
     }
 
     #[test]
@@ -3782,7 +3900,10 @@ mod interaction_tests {
         let divider = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
         editor.circuit = divider.clone();
         editor.saved = divider;
-        editor.sampling = Settings::default();
+        editor.sampling = Settings {
+            timestep: 0.1,
+            ..Settings::default()
+        };
         editor.run();
         wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
         let _ = frame(&mut editor, &ctx, vec![]);
@@ -3802,7 +3923,6 @@ mod interaction_tests {
             dynamic_search: true,
             sampling: Settings {
                 mode: simulation::Mode::Timed,
-                timestep: 1e-3,
                 end: 2.5e-3,
                 save_from: 0.0,
                 ..Settings::default()
