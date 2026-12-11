@@ -94,10 +94,11 @@ ladder showed no consistent difference. The working tree keeps the shortcut.
 The fixture checks and workspace tests cover finite readings, overload
 diagnostics, and failed solves. Topology caching remains deferred for single-pass linear ladders. However,
 separating validation, topology, and symbolic matrix structure from numeric
-stamping becomes much higher leverage once multi-point AC sweeps (`0.0.35`) and
-multi-iteration nonlinear Newton-Raphson solves (`0.0.36`) multiply per-solve
-setup overhead; that split is scheduled at `0.0.32` in the
-[roadmap](roadmap.md).
+stamping becomes much higher leverage once multi-point AC sweeps and
+multi-iteration nonlinear Newton-Raphson solves multiply per-solve setup
+overhead; that split is scheduled in the
+[symbolic/numeric solver separation](roadmap.md#5-symbolicnumeric-solver-separation)
+milestone of the roadmap.
 
 ## Desktop test verification (v0.0.13)
 

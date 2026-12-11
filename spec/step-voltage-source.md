@@ -104,6 +104,8 @@ one time constant after the step is approximately `6.321 V`.
 A nonzero source transition time changes how quickly the source reaches its
 final level. It does not change or replace the capacitor's own starting voltage.
 Explicit transient initialization (“Start at zero” vs. “Start from DC operating
-point”) is scheduled for `0.0.26` in the [roadmap](../docs/roadmap.md), and
-user-defined capacitor starting voltages remain deferred as described in the
+point”) is scheduled in the [roadmap](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization);
+under DC-op initialization (`t = 0⁻`), an instantaneous step source evaluates
+to `V_initial` rather than `V_final` so a `0 → 10 V` step charges from `0 V`.
+User-defined capacitor starting voltages remain deferred as described in the
 [capacitor specification](capacitor.md).

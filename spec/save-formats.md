@@ -7,7 +7,7 @@ reserved for a possible future web edition, though sharing `.crtm` is preferred
 unless web-only requirements justify a separate format. Cirtam reads and writes
 UTF-8 JSON with the top-level fields `format` (the string `cirtam`), `version`,
 and `circuit`. The editor saves version 2 with explicit connection records.
-Version 1 documents (from the pre-reset `0.1` baseline) with either `cirtam` or
+Version 1 documents (the legacy coordinate-based format) with either `cirtam` or
 the legacy `cirmat` identifier still open. Older readers need an update to read
 version 2.
 
@@ -51,7 +51,8 @@ With rotation 0, terminal 1 is two grid steps left of center and terminal 2
 is two steps right. Ground has only terminal 1. A wire is a pair of distinct
 points such as `[[0, 1], [2, 3]]`. Slanted segments are allowed. (This 1- and
 2-terminal layout applies to the current linear components; general N-terminal
-geometry is planned before 3+ pin devices in `0.0.40`.)
+geometry is planned in the [post-0.1.0 roadmap](../docs/roadmap.md#candidate-010-scope-and-post-010-tracks)
+before 3+ pin devices.)
 
 Version 2 adds a `connections` object with two arrays. Its `terminals`
 array parallels `components` and contains one node ID per terminal in
@@ -110,9 +111,10 @@ kind-specific fields has two known limits:
   `actual_ohms`, `step`, and future device parameters) grows cross-field
   rejection rules quadratically across component kinds.
 
-Before adding inductors, sinusoidal sources, and semiconductors, roadmap slot
-`0.0.24` plans an extensible component-parameter representation (such as a
-tagged parameter schema or `.crtm` version 3 with explicit feature/version
+Before adding inductors and sinusoidal sources, the
+[extensible schema milestone](../docs/roadmap.md#2-crtm-compatibility-audit-and-extensible-schema)
+plans an extensible component-parameter representation (such as a tagged
+parameter schema or `.crtm` version 3 with explicit feature/version
 diagnostics) while preserving load compatibility with version 1 and version 2
 documents.
 

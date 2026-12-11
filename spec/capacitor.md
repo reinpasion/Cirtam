@@ -5,9 +5,10 @@ capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
 their capacitance, position, rotation, terminals, and wiring; the
 [save format](save-formats.md) documents the representation. Cirtam 0.0.13
 uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
-capacitor. Cirtam 0.0.15 plots retained Timed transient samples, while
-trace-selection improvements (0.0.16) and Live transient runs (0.0.17) remain
-scheduled in the [roadmap](../docs/roadmap.md).
+capacitor. Cirtam 0.0.15 plots retained Timed transient samples, showing voltage
+by default with the existing current selection available. A saved RC example
+with trace-inspection improvements and Live transient runs are planned in the
+[roadmap](../docs/roadmap.md).
 
 ## Capacitance entry
 
@@ -33,7 +34,8 @@ report a floating-node diagnostic for the affected node.
 > Implementation status (0.0.15): DC-only solves (`solver::solve`, Live mode,
 > and `cirtam-inspect`) currently reject circuits containing capacitors and
 > direct users to Timed mode. Enabling capacitor DC operating-point solving
-> alongside explicit DC vs. Transient mode selection is scheduled for `0.0.25`.
+> alongside explicit DC vs. Transient mode selection is scheduled in the
+> [explicit analysis mode milestone](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization).
 
 ## First transient case
 
@@ -44,21 +46,22 @@ capacitor terminal 2 to the grounded source negative terminal. The
 10 V at time zero with a zero transition time. Start the capacitor with 0 V
 across its terminals and advance using fixed-step Backward Euler.
 
-Trapezoidal (`0.0.29`) and Gear 2 (`0.0.30`) integration are planned successors
-before RLC damping validation (`0.0.31`), because Backward Euler introduces
-artificial numerical damping on oscillatory circuits. Validate each separately
-against reference circuits before switching from Backward Euler. Note that
-supporting Trapezoidal and Gear 2 requires extending run-local transient state
-beyond a single prior voltage (prior current/derivative or multi-step history
-and previous step durations).
+Trapezoidal and Gear 2 integration are planned successors before RLC damping
+validation, because Backward Euler introduces artificial numerical damping on
+oscillatory circuits (see the [inductor and integrator roadmap](../docs/roadmap.md#4-inductors-rl-trapezoidalgear-2-and-rlc-damping)).
+Validate each separately against reference circuits before switching from
+Backward Euler. Note that supporting Trapezoidal and Gear 2 requires extending
+run-local transient state beyond a single prior voltage (prior
+current/derivative or multi-step history and previous step durations).
 
-General transient initialization (“Start at zero” vs. “Start from DC operating
-point”) is scheduled for `0.0.26` so existing zero-start circuits keep their
-electrical meaning while DC-biased circuits can start in steady state;
-user-defined per-capacitor starting voltages remain deferred. Connecting an
-ideal voltage source directly across an ideal capacitor on a `0 s` step yields
-a timestep-dependent Backward Euler impulse (`C × ΔV / dt`) rather than a
-topology diagnostic; explicit warning coverage is scheduled for `0.0.27`.
+Explicit transient initialization (“Start at zero” vs. “Start from DC operating
+point”) is scheduled in the [roadmap](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization)
+so existing zero-start circuits keep their electrical meaning while DC-biased
+circuits can start in steady state; user-defined per-capacitor starting voltages
+remain deferred. Connecting an ideal voltage source directly across an ideal
+capacitor on a `0 s` step yields a timestep-dependent Backward Euler impulse
+(`C × ΔV / dt`) rather than a topology diagnostic; explicit warning coverage
+is planned alongside inductors.
 
 ## Backward Euler companion
 
