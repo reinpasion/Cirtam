@@ -5,7 +5,7 @@ use crate::{
 };
 use cirtam_core::topology::Node;
 use cirtam_core::{
-    circuit::{Circuit, Component, Kind, Point, Ratings},
+    circuit::{Circuit, Component, ComponentParams, Kind, Point},
     diagnostics::{Diagnostic, Location, Severity},
     persistence::{self, CIRTAM_EXTENSION},
     solver::Solution,
@@ -299,28 +299,69 @@ impl Editor {
             .map_or(&self.circuit.components[index], |sample| {
                 &sample.circuit.components[index]
             });
+        let (value, final_voltage, transition_time, power_rating, tolerance) = match c.params {
+            ComponentParams::Resistor {
+                ohms,
+                tolerance_percent,
+                power_watts,
+                ..
+            } => (
+                ohms.to_string(),
+                String::new(),
+                String::new(),
+                power_watts.map(|v| v.to_string()).unwrap_or_default(),
+                tolerance_percent.map(|v| v.to_string()).unwrap_or_default(),
+            ),
+            ComponentParams::Capacitor { farads } => (
+                farads.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            ComponentParams::Voltage { volts } => (
+                volts.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            ComponentParams::StepVoltage {
+                initial_volts,
+                final_volts,
+                transition_seconds,
+            } => (
+                initial_volts.to_string(),
+                final_volts.to_string(),
+                transition_seconds.to_string(),
+                String::new(),
+                String::new(),
+            ),
+            ComponentParams::Current { amperes } => (
+                amperes.to_string(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+            ComponentParams::Ground {}
+            | ComponentParams::Voltmeter {}
+            | ComponentParams::Ammeter {} => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
         self.details = Some(Details {
             index,
             label: c.label.clone(),
-            value: c.value.to_string(),
-            final_voltage: c
-                .step
-                .map(|step| step.final_volts.to_string())
-                .unwrap_or_default(),
-            transition_time: c
-                .step
-                .map(|step| step.transition_seconds.to_string())
-                .unwrap_or_default(),
-            power_rating: c
-                .ratings
-                .power_watts
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
-            tolerance: c
-                .ratings
-                .tolerance_percent
-                .map(|value| value.to_string())
-                .unwrap_or_default(),
+            value,
+            final_voltage,
+            transition_time,
+            power_rating,
+            tolerance,
             focus_value,
             error: None,
         });
@@ -331,7 +372,7 @@ impl Editor {
             return;
         };
         let c = &self.circuit.components[details.index];
-        let kind = c.kind;
+        let kind = c.kind();
         let mut open = true;
         let mut apply = false;
         let mut cancel = false;
@@ -415,19 +456,6 @@ impl Editor {
                         }
                         });
                         ui.label("Changing nominal resistance or tolerance samples a new actual resistance.");
-                    } else {
-                        if kind.unit().is_none() && c.value != 0.0 {
-                            ui.label(format!("Apply will reset the stored value from {} to 0.", c.value));
-                        }
-                        for (field, value) in [
-                            ("power rating (W)", c.ratings.power_watts),
-                            ("tolerance (%)", c.ratings.tolerance_percent),
-                            ("actual resistance (Ω)", c.actual_ohms),
-                        ] {
-                            if let Some(value) = value {
-                                ui.label(format!("Apply will remove the resistor-only {field} of {value}."));
-                            }
-                        }
                     }
                     ui.horizontal(|ui| {
                         apply |= ui.button("Apply").clicked();
@@ -469,8 +497,8 @@ impl Editor {
                     let solution = &sample.solution;
                     let label = if failed { "Last good reading" } else { "Reading" };
                     ui.monospace(format!("{label} at {:.9} s", sample.time));
-                    if simulation::is_live_source(kind) {
-                        ui.label(format!("Applied source value  {} {}", display_metric(c.value), kind.unit().unwrap_or("")));
+                    if let Some(value) = c.params.live_dc_source_value() {
+                        ui.label(format!("Applied source value  {} {}", display_metric(value), kind.unit().unwrap_or("")));
                     }
                     if !c.label.is_empty() {
                         ui.label(&c.label);
@@ -535,49 +563,67 @@ impl Editor {
 
     fn apply_details(&mut self, details: &mut Details) {
         let component = &self.circuit.components[details.index];
-        let kind = component.kind;
-        let candidate = if kind == Kind::StepVoltage {
-            kind.parse_value(&details.value).and_then(|initial| {
-                let final_volts = kind.parse_value(&details.final_voltage)?;
-                let transition_seconds =
-                    cirtam_core::circuit::parse_seconds(&details.transition_time)?;
-                let mut updated = component.clone();
-                updated.value = initial;
-                updated.step = Some(cirtam_core::circuit::StepSettings {
-                    final_volts,
-                    transition_seconds,
-                });
-                updated.ratings = Ratings::default();
-                updated.actual_ohms = None;
-                updated.label.clone_from(&details.label);
-                updated.validate_values()?;
-                Ok(updated)
-            })
-        } else {
-            kind.unit()
-                .map_or(Ok(0.0), |_| kind.parse_value(&details.value))
-                .and_then(|value| {
-                    let ratings = if kind == Kind::Resistor {
-                        Ratings {
-                            power_watts: optional_rating(&details.power_rating, "Power rating")?,
-                            tolerance_percent: optional_rating(&details.tolerance, "Tolerance")?,
-                        }
-                    } else {
-                        Ratings::default()
+        let kind = component.kind();
+        let candidate = (|| -> Result<Component, String> {
+            let mut updated = component.clone();
+            updated.label.clone_from(&details.label);
+            match updated.params {
+                ComponentParams::StepVoltage { .. } => {
+                    let initial_volts = kind.parse_value(&details.value)?;
+                    let final_volts = kind.parse_value(&details.final_voltage)?;
+                    let transition_seconds =
+                        cirtam_core::circuit::parse_seconds(&details.transition_time)?;
+                    updated.params = ComponentParams::StepVoltage {
+                        initial_volts,
+                        final_volts,
+                        transition_seconds,
                     };
-                    let mut updated = component.clone();
-                    crate::resistance::edit_values(&mut updated, value, ratings)?;
-                    updated.validate_values().map_err(|error| {
-                        if kind == Kind::Resistor && updated.actual_ohms.is_some() {
-                            format!("{error} Change the nominal resistance or tolerance to replace or clear the stored sample.")
-                        } else {
-                            error
-                        }
-                    })?;
-                    updated.label.clone_from(&details.label);
-                    Ok(updated)
-                })
-        };
+                }
+                ComponentParams::Resistor { .. } => {
+                    let ohms = kind.parse_value(&details.value)?;
+                    let power_watts = optional_rating(&details.power_rating, "Power rating")?;
+                    let tolerance_percent = optional_rating(&details.tolerance, "Tolerance")?;
+                    crate::resistance::edit_resistor(
+                        &mut updated,
+                        ohms,
+                        power_watts,
+                        tolerance_percent,
+                    )?;
+                }
+                ComponentParams::Capacitor { .. } => {
+                    updated.params = ComponentParams::Capacitor {
+                        farads: kind.parse_value(&details.value)?,
+                    };
+                }
+                ComponentParams::Voltage { .. } => {
+                    updated.params = ComponentParams::Voltage {
+                        volts: kind.parse_value(&details.value)?,
+                    };
+                }
+                ComponentParams::Current { .. } => {
+                    updated.params = ComponentParams::Current {
+                        amperes: kind.parse_value(&details.value)?,
+                    };
+                }
+                ComponentParams::Ground {}
+                | ComponentParams::Voltmeter {}
+                | ComponentParams::Ammeter {} => {}
+            }
+            updated.validate_values().map_err(|error| {
+                if matches!(
+                    updated.params,
+                    ComponentParams::Resistor {
+                        actual_ohms: Some(_),
+                        ..
+                    }
+                ) {
+                    format!("{error} Change the nominal resistance or tolerance to replace or clear the stored sample.")
+                } else {
+                    error
+                }
+            })?;
+            Ok(updated)
+        })();
         match candidate {
             Ok(updated) => {
                 self.change(|circuit| circuit.components[details.index] = updated);
@@ -1096,11 +1142,11 @@ impl Editor {
                                 Some(Location::Component(index)) => {
                                     let part = &self.circuit.components[index];
                                     if part.label.is_empty() {
-                                        format!("{} #{}", part.kind.name(), index + 1)
+                                        format!("{} #{}", part.kind().name(), index + 1)
                                     } else {
                                         format!(
                                             "{} #{} ({})",
-                                            part.kind.name(),
+                                            part.kind().name(),
                                             index + 1,
                                             part.label
                                         )
@@ -1384,15 +1430,19 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: String) -> egui::Response {
 }
 
 fn show_resistor_results(ui: &mut egui::Ui, resistor: &Component, power: f64) {
-    let ratings = resistor.ratings;
-    let rating = ratings
-        .power_watts
-        .map(|value| format!("{} W", display_number(value)));
-    let tolerance = ratings
-        .tolerance_percent
-        .map(|value| format!("±{}%", display_number(value)));
-    let nominal = format!("{} Ω", display_metric(resistor.value));
-    let actual = format!("{} Ω", display_metric(resistor.effective_resistance()));
+    let ComponentParams::Resistor {
+        ohms,
+        tolerance_percent,
+        power_watts,
+        actual_ohms,
+    } = resistor.params
+    else {
+        return;
+    };
+    let rating = power_watts.map(|value| format!("{} W", display_number(value)));
+    let tolerance = tolerance_percent.map(|value| format!("±{}%", display_number(value)));
+    let nominal = format!("{} Ω", display_metric(ohms));
+    let actual = format!("{} Ω", display_metric(actual_ohms.unwrap_or(ohms)));
     for (label, value) in [
         ("Nominal resistance", Some(nominal)),
         ("Tolerance", tolerance),
@@ -1401,10 +1451,10 @@ fn show_resistor_results(ui: &mut egui::Ui, resistor: &Component, power: f64) {
     ] {
         detail_row(ui, label, value.unwrap_or_else(|| "Unspecified".into()));
     }
-    if ratings.power_watts.is_some_and(|rating| power > rating) {
+    if power_watts.is_some_and(|rating| power > rating) {
         ui.colored_label(ui.visuals().error_fg_color, "Power rating exceeded");
     }
-    if resistor.actual_ohms.is_none() && ratings.tolerance_percent.is_some() {
+    if actual_ohms.is_none() && tolerance_percent.is_some() {
         ui.label("This circuit has no stored sample for this resistor. The solve uses its nominal resistance.");
     }
 }
@@ -1752,10 +1802,15 @@ mod interaction_tests {
             run.snapshot.latest.as_ref().unwrap().step == 1
         });
         assert_eq!(
-            editor.latest_sample().unwrap().circuit.components[0].value,
-            4e-3
+            editor.latest_sample().unwrap().circuit.components[0]
+                .params
+                .live_dc_source_value(),
+            Some(4e-3)
         );
-        assert_eq!(editor.circuit.components[0].value, 2e-3);
+        assert_eq!(
+            editor.circuit.components[0].params.live_dc_source_value(),
+            Some(2e-3)
+        );
     }
 
     #[test]
@@ -1808,10 +1863,9 @@ mod interaction_tests {
             editor.active_run().unwrap().queue_source(0, value).unwrap();
             editor.run();
             wait_for_run(editor, |run| {
-                run.snapshot
-                    .latest
-                    .as_ref()
-                    .is_some_and(|sample| sample.circuit.components[0].value == value)
+                run.snapshot.latest.as_ref().is_some_and(|sample| {
+                    sample.circuit.components[0].params.live_dc_source_value() == Some(value)
+                })
             });
         };
 
@@ -1889,10 +1943,10 @@ mod interaction_tests {
     }
 
     #[test]
-    fn details_cancel_preserves_malformed_data_and_apply_repairs_fixed_components() {
+    fn details_cancel_preserves_malformed_data_and_apply_repairs_invalid_values() {
         let ctx = egui::Context::default();
         let mut editor = Editor {
-            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            circuit: persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap(),
             ..Editor::default()
         };
 
@@ -1924,18 +1978,47 @@ mod interaction_tests {
             }
         };
 
-        for kind in [Kind::Ground, Kind::Ammeter, Kind::Voltmeter] {
-            let index = editor
-                .circuit
-                .components
-                .iter()
-                .position(|part| part.kind == kind)
-                .unwrap();
-            let component = &mut editor.circuit.components[index];
-            component.value = 1.0;
-            if kind == Kind::Ground {
-                component.actual_ohms = Some(1.0);
-            }
+        for (index, malformed_params, repaired_value, repaired_params) in [
+            (
+                0,
+                ComponentParams::StepVoltage {
+                    initial_volts: 0.0,
+                    final_volts: 10.0,
+                    transition_seconds: -0.01,
+                },
+                "0",
+                ComponentParams::StepVoltage {
+                    initial_volts: 0.0,
+                    final_volts: 10.0,
+                    transition_seconds: 0.0,
+                },
+            ),
+            (
+                1,
+                ComponentParams::Resistor {
+                    ohms: -10.0,
+                    tolerance_percent: None,
+                    power_watts: None,
+                    actual_ohms: None,
+                },
+                "1000",
+                ComponentParams::Resistor {
+                    ohms: 1000.0,
+                    tolerance_percent: None,
+                    power_watts: None,
+                    actual_ohms: None,
+                },
+            ),
+            (
+                2,
+                ComponentParams::Capacitor { farads: 0.0 },
+                "10 uF",
+                ComponentParams::Capacitor {
+                    farads: Kind::Capacitor.parse_value("10 uF").unwrap(),
+                },
+            ),
+        ] {
+            editor.circuit.components[index].params = malformed_params;
             let original = editor.circuit.clone();
             editor.open_details(index, false);
             frame(&mut editor, &ctx, vec![]);
@@ -1944,34 +2027,24 @@ mod interaction_tests {
             let undo_count = editor.undo.len();
             editor.details.as_mut().unwrap().label = "Unapplied label".into();
             let output = frame(&mut editor, &ctx, vec![]);
-            let shows = |message: &str| {
-                output.shapes.iter().any(|shape| {
-                    matches!(
-                        &shape.shape,
-                        egui::Shape::Text(text) if text.galley.job.text.contains(message)
-                    )
-                })
-            };
-            assert!(shows("Apply will reset the stored value from 1 to 0."));
-            assert_eq!(
-                shows("Apply will remove the resistor-only actual resistance"),
-                kind == Kind::Ground
-            );
             click_button(&mut editor, &output, "Cancel");
             assert!(editor.details.is_none());
             assert_eq!(editor.circuit, original);
             assert_eq!(editor.undo.len(), undo_count);
 
             editor.open_details(index, false);
+            if index == 0 {
+                editor.details.as_mut().unwrap().transition_time = repaired_value.into();
+            } else {
+                editor.details.as_mut().unwrap().value = repaired_value.into();
+            }
             let output = frame(&mut editor, &ctx, vec![]);
             click_button(&mut editor, &output, "Apply");
             assert_eq!(editor.details.as_ref().unwrap().error, None);
             assert_eq!(editor.undo.len(), undo_count + 1);
             let mut expected = original.clone();
-            expected.components[index].value = 0.0;
-            expected.components[index].actual_ohms = None;
+            expected.components[index].params = repaired_params;
             assert_eq!(editor.circuit, expected);
-            solver::solve(&editor.circuit).unwrap();
             let encoded = persistence::encode(&editor.circuit).unwrap();
             assert_eq!(persistence::decode(&encoded).unwrap(), expected);
 
@@ -1983,28 +2056,21 @@ mod interaction_tests {
     }
 
     #[test]
-    fn details_apply_clears_stray_resistor_fields_from_a_negative_source() {
+    fn details_apply_repairs_negative_resistor_and_preserves_negative_dc_source() {
         let mut editor = Editor {
             circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
             ..Editor::default()
         };
-        let source = &mut editor.circuit.components[0];
-        source.value = -10.0;
-        source.ratings = Ratings {
-            power_watts: Some(1.0),
-            tolerance_percent: Some(5.0),
-        };
-        source.actual_ohms = Some(1.0);
-
+        editor.circuit.components[0].params = ComponentParams::Voltage { volts: -10.0 };
         editor.open_details(0, false);
         let mut draft = editor.details.take().unwrap();
+        draft.label = "Supply".into();
         editor.apply_details(&mut draft);
         assert_eq!(draft.error, None);
-        let repaired = &editor.circuit.components[0];
-        assert_eq!(repaired.value, -10.0);
-        assert_eq!(repaired.ratings, Ratings::default());
-        assert_eq!(repaired.actual_ohms, None);
-        assert_eq!(editor.undo.len(), 1);
+        assert_eq!(
+            editor.circuit.components[0].params,
+            ComponentParams::Voltage { volts: -10.0 }
+        );
         solver::solve(&editor.circuit).unwrap();
         persistence::encode(&editor.circuit).unwrap();
     }
@@ -2013,9 +2079,13 @@ mod interaction_tests {
     fn details_apply_preserves_resistor_samples_and_rejects_invalid_retained_samples() {
         let mut editor = Editor::default();
         let mut resistor = Component::new(Kind::Resistor, Point(0, 0));
-        resistor.ratings.tolerance_percent = Some(5.0);
         let valid: f64 = 1001.1234567890123;
-        resistor.actual_ohms = Some(valid);
+        resistor.params = ComponentParams::Resistor {
+            ohms: 1000.0,
+            tolerance_percent: Some(5.0),
+            power_watts: None,
+            actual_ohms: Some(valid),
+        };
         wiring::add_component(&mut editor.circuit, resistor).unwrap();
 
         editor.open_details(0, false);
@@ -2024,27 +2094,42 @@ mod interaction_tests {
         assert!(editor.undo.is_empty());
         draft.label = "Renamed".into();
         editor.apply_details(&mut draft);
+        let actual_of = |part: &Component| match part.params {
+            ComponentParams::Resistor { actual_ohms, .. } => actual_ohms,
+            _ => None,
+        };
         assert_eq!(
-            editor.circuit.components[0].actual_ohms.unwrap().to_bits(),
+            actual_of(&editor.circuit.components[0]).unwrap().to_bits(),
             valid.to_bits()
         );
         draft.power_rating = "0.25".into();
         editor.apply_details(&mut draft);
         assert_eq!(draft.error, None);
         assert_eq!(
-            editor.circuit.components[0].actual_ohms.unwrap().to_bits(),
+            actual_of(&editor.circuit.components[0]).unwrap().to_bits(),
             valid.to_bits()
         );
 
-        editor.circuit.components[0].actual_ohms = None;
-        draft.label = "Legacy".into();
+        if let ComponentParams::Resistor { actual_ohms, .. } =
+            &mut editor.circuit.components[0].params
+        {
+            *actual_ohms = None;
+        }
+        draft.label = "No sample".into();
         editor.apply_details(&mut draft);
         assert_eq!(draft.error, None);
-        assert_eq!(editor.circuit.components[0].actual_ohms, None);
-        assert_eq!(editor.circuit.components[0].effective_resistance(), 1000.0);
+        assert_eq!(actual_of(&editor.circuit.components[0]), None);
+        assert_eq!(
+            editor.circuit.components[0].effective_resistance(),
+            Some(1000.0)
+        );
 
         editor.history(false);
-        editor.circuit.components[0].actual_ohms = Some(2000.0);
+        if let ComponentParams::Resistor { actual_ohms, .. } =
+            &mut editor.circuit.components[0].params
+        {
+            *actual_ohms = Some(2000.0);
+        }
         let original = editor.circuit.clone();
         let undo = editor.undo.clone();
         let redo = editor.redo.clone();
@@ -2065,7 +2150,7 @@ mod interaction_tests {
         draft.tolerance = "10".into();
         editor.apply_details(&mut draft);
         assert_eq!(draft.error, None);
-        assert!((900.0..=1100.0).contains(&editor.circuit.components[0].actual_ohms.unwrap()));
+        assert!((900.0..=1100.0).contains(&actual_of(&editor.circuit.components[0]).unwrap()));
         assert_eq!(editor.circuit.components[0].label, "Keep this draft");
         assert_eq!(editor.undo.len(), undo.len() + 1);
     }
@@ -2134,7 +2219,7 @@ mod interaction_tests {
 
         let mut source = Component::new(Kind::Voltage, Point(0, 0));
         source.label = "Supply".into();
-        source.value = 10.0;
+        source.params = ComponentParams::Voltage { volts: 10.0 };
         wiring::add_component(&mut editor.circuit, source).unwrap();
         let output = frame(&mut editor, &ctx, vec![]);
         let caption = text_rect(&output, "Supply · 10 V").center();
@@ -2300,7 +2385,14 @@ mod interaction_tests {
             Component::new(Kind::Resistor, Point(0, 0)),
         )
         .unwrap();
-        editor.change(|circuit| circuit.components[0].value = 2000.0);
+        editor.change(|circuit| {
+            circuit.components[0].params = ComponentParams::Resistor {
+                ohms: 2000.0,
+                tolerance_percent: None,
+                power_watts: None,
+                actual_ohms: None,
+            }
+        });
         let edit_menu = click_text(&mut editor, &ctx, "Edit");
         let menu_highlight = if ctx.style().visuals.dark_mode {
             egui::Color32::from_white_alpha(14)
@@ -2313,7 +2405,10 @@ mod interaction_tests {
             menu_highlight
         ));
         click_text(&mut editor, &ctx, "Undo");
-        assert_eq!(editor.circuit.components[0].value, 1000.0);
+        assert_eq!(
+            editor.circuit.components[0].effective_resistance(),
+            Some(1000.0)
+        );
         assert_eq!(editor.redo.len(), 1);
 
         click_text(&mut editor, &ctx, "View");
@@ -2634,26 +2729,39 @@ mod interaction_tests {
     fn editor_history_caps_snapshots_and_clears_redo_on_new_edit() {
         let mut editor = Editor::default();
         let mut source = Component::new(Kind::Voltage, Point(0, 0));
-        source.value = 0.0;
+        source.params = ComponentParams::Voltage { volts: 0.0 };
         wiring::add_component(&mut editor.circuit, source).unwrap();
 
         for value in 1..=105 {
-            editor.change(|c| c.components[0].value = f64::from(value));
+            editor.change(|c| {
+                c.components[0].params = ComponentParams::Voltage {
+                    volts: f64::from(value),
+                }
+            });
         }
         assert_eq!(editor.undo.len(), 100);
 
         for value in (5..105).rev() {
             editor.history(false);
-            assert_eq!(editor.circuit.components[0].value, f64::from(value));
+            assert_eq!(
+                editor.circuit.components[0].params.live_dc_source_value(),
+                Some(f64::from(value))
+            );
         }
         editor.history(false);
-        assert_eq!(editor.circuit.components[0].value, 5.0);
+        assert_eq!(
+            editor.circuit.components[0].params.live_dc_source_value(),
+            Some(5.0)
+        );
         assert!(editor.undo.is_empty());
         assert_eq!(editor.redo.len(), 100);
 
         for value in 6..=105 {
             editor.history(true);
-            assert_eq!(editor.circuit.components[0].value, f64::from(value));
+            assert_eq!(
+                editor.circuit.components[0].params.live_dc_source_value(),
+                Some(f64::from(value))
+            );
         }
         assert_eq!(editor.undo.len(), 100);
         assert!(editor.redo.is_empty());
@@ -2661,66 +2769,77 @@ mod interaction_tests {
         editor.history(false);
         editor
             .try_change(|c| {
-                c.components[0].value = 200.0;
+                c.components[0].params = ComponentParams::Voltage { volts: 200.0 };
                 Ok(())
             })
             .unwrap();
         assert_eq!(editor.undo.len(), 100);
         assert!(editor.redo.is_empty());
         editor.history(true);
-        assert_eq!(editor.circuit.components[0].value, 200.0);
+        assert_eq!(
+            editor.circuit.components[0].params.live_dc_source_value(),
+            Some(200.0)
+        );
         editor.history(false);
-        assert_eq!(editor.circuit.components[0].value, 104.0);
+        assert_eq!(
+            editor.circuit.components[0].params.live_dc_source_value(),
+            Some(104.0)
+        );
         editor.history(true);
-        assert_eq!(editor.circuit.components[0].value, 200.0);
+        assert_eq!(
+            editor.circuit.components[0].params.live_dc_source_value(),
+            Some(200.0)
+        );
     }
 
     #[test]
     fn resistance_edits_and_paste_keep_samples_in_history() {
         let mut editor = Editor::default();
         let mut resistor = Component::new(Kind::Resistor, Point(0, 0));
-        let ratings = Ratings {
-            tolerance_percent: Some(5.0),
-            ..Default::default()
+        crate::resistance::edit_resistor(&mut resistor, 10_000.0, None, Some(5.0)).unwrap();
+        let actual_of = |part: &Component| match part.params {
+            ComponentParams::Resistor { actual_ohms, .. } => actual_ohms,
+            _ => None,
         };
-        crate::resistance::edit_values(&mut resistor, 10_000.0, ratings).unwrap();
-        let first = resistor.actual_ohms.unwrap();
+        let first = actual_of(&resistor).unwrap();
         assert!((9500.0..=10_500.0).contains(&first));
         wiring::add_component(&mut editor.circuit, resistor).unwrap();
         let mut edited = editor.circuit.components[0].clone();
-        crate::resistance::edit_values(&mut edited, 20_000.0, ratings).unwrap();
-        let second = edited.actual_ohms.unwrap();
+        crate::resistance::edit_resistor(&mut edited, 20_000.0, None, Some(5.0)).unwrap();
+        let second = actual_of(&edited).unwrap();
         assert!((19_000.0..=21_000.0).contains(&second));
-        let updated_rating = Ratings {
-            power_watts: Some(0.25),
-            ..ratings
-        };
-        crate::resistance::edit_values(&mut edited, 20_000.0, updated_rating).unwrap();
-        assert_eq!(edited.actual_ohms, Some(second));
+        crate::resistance::edit_resistor(&mut edited, 20_000.0, Some(0.25), Some(5.0)).unwrap();
+        assert_eq!(actual_of(&edited), Some(second));
 
         editor.change(|c| c.components[0] = edited);
         editor.history(false);
-        assert_eq!(editor.circuit.components[0].actual_ohms, Some(first));
+        assert_eq!(actual_of(&editor.circuit.components[0]), Some(first));
         editor.history(true);
-        assert_eq!(editor.circuit.components[0].actual_ohms, Some(second));
+        assert_eq!(actual_of(&editor.circuit.components[0]), Some(second));
 
-        // Copy a legacy resistor with tolerance and no sample.
-        editor.circuit.components[0].actual_ohms = None;
+        // Copy a resistor with tolerance and no sample.
+        if let ComponentParams::Resistor { actual_ohms, .. } =
+            &mut editor.circuit.components[0].params
+        {
+            *actual_ohms = None;
+        }
         editor.selection.insert(Item::Component(0));
         editor.copy_selection(&egui::Context::default(), ClipboardAction::Copy);
         editor.paste();
-        let pasted = editor.circuit.components[1].actual_ohms.unwrap();
+        let pasted = actual_of(&editor.circuit.components[1]).unwrap();
         assert!((19_000.0..=21_000.0).contains(&pasted));
-        assert!(editor.circuit.components[0].actual_ohms.is_none());
+        assert!(actual_of(&editor.circuit.components[0]).is_none());
         editor.history(false);
         editor.history(true);
-        assert_eq!(editor.circuit.components[1].actual_ohms, Some(pasted));
-        let clear = Ratings {
-            tolerance_percent: None,
-            ..updated_rating
-        };
-        crate::resistance::edit_values(&mut editor.circuit.components[1], 20_000.0, clear).unwrap();
-        assert!(editor.circuit.components[1].actual_ohms.is_none());
+        assert_eq!(actual_of(&editor.circuit.components[1]), Some(pasted));
+        crate::resistance::edit_resistor(
+            &mut editor.circuit.components[1],
+            20_000.0,
+            Some(0.25),
+            None,
+        )
+        .unwrap();
+        assert!(actual_of(&editor.circuit.components[1]).is_none());
     }
 
     #[test]
@@ -2806,10 +2925,12 @@ mod interaction_tests {
             circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
             ..Editor::default()
         };
-        let resistor = &mut editor.circuit.components[1];
-        resistor.ratings.tolerance_percent = Some(5.0);
-        resistor.ratings.power_watts = Some(0.25);
-        resistor.actual_ohms = Some(1007.25);
+        editor.circuit.components[1].params = ComponentParams::Resistor {
+            ohms: 1000.0,
+            tolerance_percent: Some(5.0),
+            power_watts: Some(0.25),
+            actual_ohms: Some(1007.25),
+        };
         let original = editor.circuit.clone();
         editor
             .selection
@@ -3325,10 +3446,17 @@ mod interaction_tests {
         details.transition_time = "10m".into();
         editor.apply_details(&mut details);
         assert!(details.error.is_none(), "{:?}", details.error);
-        let step = editor.circuit.components[0].step.unwrap();
-        assert_eq!(editor.circuit.components[0].value, -2.5);
-        assert_eq!(step.final_volts, 5000.0);
-        assert!((step.transition_seconds - 0.01).abs() < 1e-12);
+        let ComponentParams::StepVoltage {
+            initial_volts,
+            final_volts,
+            transition_seconds,
+        } = editor.circuit.components[0].params
+        else {
+            panic!("expected step voltage");
+        };
+        assert_eq!(initial_volts, -2.5);
+        assert_eq!(final_volts, 5000.0);
+        assert!((transition_seconds - 0.01).abs() < 1e-12);
 
         let edited = editor.circuit.clone();
         for (initial, final_voltage, transition_time) in [
@@ -3354,20 +3482,19 @@ mod interaction_tests {
         editor.apply_details(&mut details);
         assert!(details.error.is_none());
         assert_eq!(
-            editor.circuit.components[0].step,
-            Some(cirtam_core::circuit::StepSettings {
+            editor.circuit.components[0].params,
+            ComponentParams::StepVoltage {
+                initial_volts: 0.0,
                 final_volts: 10.0,
                 transition_seconds: 0.0,
-            })
+            }
         );
     }
 
     fn step_source_circuit() -> Circuit {
         let mut circuit =
             persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-        circuit.components[0].kind = Kind::StepVoltage;
-        circuit.components[0].value = 0.0;
-        circuit.components[0].step = Some(cirtam_core::circuit::StepSettings::default());
+        circuit.components[0].params = ComponentParams::default_for(Kind::StepVoltage);
         circuit
     }
 
@@ -3378,9 +3505,7 @@ mod interaction_tests {
             let ctx = egui::Context::default();
             let mut circuit = rc.clone();
             if source_kind == Kind::Voltage {
-                circuit.components[0].kind = source_kind;
-                circuit.components[0].value = 10.0;
-                circuit.components[0].step = None;
+                circuit.components[0].params = ComponentParams::Voltage { volts: 10.0 };
             }
             let mut editor = Editor {
                 saved: circuit.clone(),
@@ -3484,11 +3609,15 @@ mod interaction_tests {
             "Capacitance"
         ));
         let mut details = editor.details.take().unwrap();
+        let cap_farads = |part: &Component| match part.params {
+            ComponentParams::Capacitor { farads } => farads,
+            _ => panic!("expected capacitor"),
+        };
         for (input, farads) in [("10 µF", 1e-5_f64), ("100 nF", 1e-7)] {
             details.value = input.into();
             editor.apply_details(&mut details);
             assert!(details.error.is_none());
-            assert!((editor.circuit.components[0].value / farads - 1.0).abs() < 1e-12);
+            assert!((cap_farads(&editor.circuit.components[0]) / farads - 1.0).abs() < 1e-12);
         }
         let edited = editor.circuit.clone();
         for input in ["0", "-5 µF", "NaN", "1e308 GF", "1e-320 pF"] {
@@ -3498,7 +3627,7 @@ mod interaction_tests {
             assert_eq!(editor.circuit, edited);
         }
         editor.history(false);
-        assert!((editor.circuit.components[0].value / 1e-5 - 1.0).abs() < 1e-12);
+        assert!((cap_farads(&editor.circuit.components[0]) / 1e-5 - 1.0).abs() < 1e-12);
     }
 
     fn temp_crtm_path(tag: &str) -> std::path::PathBuf {
@@ -3527,7 +3656,7 @@ mod interaction_tests {
         let mut capacitor = Component::new(Kind::Capacitor, Point(15, 0));
         capacitor.rotation = 1;
         capacitor.label = "C1".into();
-        capacitor.value = 4.7e-6;
+        capacitor.params = ComponentParams::Capacitor { farads: 4.7e-6 };
         editor
             .try_change(|c| wiring::add_component(c, capacitor))
             .unwrap();
@@ -3557,10 +3686,13 @@ mod interaction_tests {
         assert_eq!(reopened, edited);
         let part = &reopened.components[index];
         assert_eq!(
-            (part.kind, part.at, part.rotation),
+            (part.kind(), part.at, part.rotation),
             (Kind::Capacitor, Point(15, 0), 1)
         );
-        assert_eq!((part.label.as_str(), part.value), ("C1", 4.7e-6));
+        assert_eq!(
+            (part.label.as_str(), part.params),
+            ("C1", ComponentParams::Capacitor { farads: 4.7e-6 })
+        );
         assert_eq!(
             reopened.connections.terminals[index],
             edited.connections.terminals[index]
@@ -3589,8 +3721,8 @@ mod interaction_tests {
         let original = divider
             .replacen(
                 "\"components\": [",
-                "\"components\": [{\"kind\": \"Capacitor\", \"at\": [15, 0], \"rotation\": 1, \
-                 \"label\": \"C1\", \"value\": 0},",
+                "\"components\": [{\"at\": [15, 0], \"rotation\": 1, \"label\": \"C1\", \
+                 \"params\": {\"kind\": \"Capacitor\", \"farads\": 0}},",
                 1,
             )
             .replacen("\"terminals\": [", "\"terminals\": [[100, 101],", 1);
@@ -3598,7 +3730,7 @@ mod interaction_tests {
         std::fs::write(&path, &original).unwrap();
         let circuit = persistence::decode(&original).unwrap();
         let index = 0;
-        assert_eq!(circuit.components[index].kind, Kind::Capacitor);
+        assert_eq!(circuit.components[index].kind(), Kind::Capacitor);
         let mut editor = Editor {
             saved: circuit.clone(),
             circuit,
@@ -3624,16 +3756,23 @@ mod interaction_tests {
         details.value = "10 uF".into();
         editor.apply_details(&mut details);
         assert!(details.error.is_none());
-        let repaired = editor.circuit.components[index].value;
+        let ComponentParams::Capacitor { farads: repaired } =
+            editor.circuit.components[index].params
+        else {
+            panic!("expected capacitor");
+        };
         assert!((repaired / 1e-5 - 1.0).abs() < 1e-12);
 
         assert!(editor.save(false));
         let reopened = persistence::decode(&std::fs::read_to_string(&path).unwrap()).unwrap();
         std::fs::remove_file(&path).unwrap();
-        assert_eq!(
-            reopened.components[index].value.to_bits(),
-            repaired.to_bits()
-        );
+        let ComponentParams::Capacitor {
+            farads: reopened_farads,
+        } = reopened.components[index].params
+        else {
+            panic!("expected capacitor");
+        };
+        assert_eq!(reopened_farads.to_bits(), repaired.to_bits());
         assert_eq!(editor.saved, editor.circuit);
     }
 
@@ -3671,7 +3810,12 @@ mod interaction_tests {
     fn transient_run_shows_transient_plot_while_keeping_readings_labels_diagnostics_and_history() {
         let ctx = egui::Context::default();
         let mut rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
-        rc.components[1].ratings.power_watts = Some(0.01);
+        rc.components[1].params = ComponentParams::Resistor {
+            ohms: 1000.0,
+            tolerance_percent: None,
+            power_watts: Some(0.01),
+            actual_ohms: None,
+        };
 
         let mut editor = Editor {
             circuit: rc.clone(),

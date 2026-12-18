@@ -1,5 +1,5 @@
 use cirtam_core::{
-    circuit::{Circuit, Component, Kind, Point, Wire},
+    circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire},
     diagnostics::{Location, Severity},
     persistence, solver,
 };
@@ -23,50 +23,41 @@ fn voltage_divider_with_ideal_meters_round_trips() {
 }
 
 #[test]
-fn malformed_fixed_component_fields_load_but_are_local_solve_and_save_errors() {
+fn malformed_resistor_and_strict_v3_component_decoding() {
     let divider = include_str!("../../../examples/divider.crtm");
     let valid = persistence::decode(divider).unwrap();
     solver::solve(&valid).unwrap();
     persistence::encode(&valid).unwrap();
 
-    for (kind, field, value, expected_error) in [
-        (
-            "Ground",
-            "actual_ohms",
-            1,
-            "A sampled resistance requires resistor tolerance",
-        ),
-        ("Ground", "value", 1, "stored value must be zero"),
-        ("Ammeter", "value", -1, "stored value must be zero"),
-        ("Voltmeter", "value", 1, "stored value must be zero"),
-    ] {
-        let mut document: serde_json::Value = serde_json::from_str(divider).unwrap();
-        let components = document["circuit"]["components"].as_array_mut().unwrap();
-        let index = components
-            .iter()
-            .position(|component| component["kind"] == kind)
-            .unwrap();
-        components[index][field] = value.into();
+    // Repairable resistor error: sampled ohms without tolerance loads for repair, fails solve & save.
+    let mut document: serde_json::Value = serde_json::from_str(divider).unwrap();
+    document["circuit"]["components"][1]["params"]["actual_ohms"] = 1000.into();
+    let malformed = persistence::decode(&document.to_string()).unwrap();
+    let diagnostics = solver::solve(&malformed).unwrap_err();
+    assert!(diagnostics.iter().any(|diagnostic| {
+        diagnostic.severity == Severity::Serious
+            && diagnostic.location == Some(Location::Component(1))
+            && diagnostic
+                .message
+                .contains("A sampled resistance requires resistor tolerance")
+    }));
+    assert!(persistence::encode(&malformed)
+        .unwrap_err()
+        .contains("A sampled resistance requires resistor tolerance"));
 
-        let malformed = persistence::decode(&document.to_string()).unwrap();
-        let component = &malformed.components[index];
-        if field == "actual_ohms" {
-            assert_eq!(component.actual_ohms, Some(f64::from(value)));
-        } else {
-            assert_eq!(component.value, f64::from(value));
-        }
-        let diagnostics = solver::solve(&malformed).unwrap_err();
+    // Parameterless or mismatched variants reject extra/stray fields at decode time.
+    for (index, field, value) in [
+        (5, "actual_ohms", 1),
+        (5, "volts", 1),
+        (3, "amperes", 0),
+        (4, "volts", 1),
+    ] {
+        let mut bad: serde_json::Value = serde_json::from_str(divider).unwrap();
+        bad["circuit"]["components"][index]["params"][field] = value.into();
         assert!(
-            diagnostics
-                .iter()
-                .any(|diagnostic| diagnostic.severity == Severity::Serious
-                    && diagnostic.location == Some(Location::Component(index))
-                    && diagnostic.message.contains(expected_error)),
-            "{kind} with malformed {field} should have a local diagnostic"
+            persistence::decode(&bad.to_string()).is_err(),
+            "component {index} should reject stray field {field}"
         );
-        assert!(persistence::encode(&malformed)
-            .unwrap_err()
-            .contains(expected_error));
     }
 }
 
@@ -77,11 +68,11 @@ fn signed_sources_solve_and_round_trip() {
         (include_str!("../../../examples/current-load.crtm"), -0.002),
     ] {
         let mut circuit = persistence::decode(example).unwrap();
-        assert!(matches!(
-            circuit.components[0].kind,
-            Kind::Voltage | Kind::Current
-        ));
-        circuit.components[0].value *= -1.0;
+        match &mut circuit.components[0].params {
+            ComponentParams::Voltage { volts } => *volts *= -1.0,
+            ComponentParams::Current { amperes } => *amperes *= -1.0,
+            other => panic!("unexpected source {other:?}"),
+        }
         let encoded = persistence::encode(&circuit).unwrap();
         let reopened = persistence::decode(&encoded).unwrap();
         assert_eq!(reopened, circuit);
@@ -138,44 +129,37 @@ fn validates_si_prefixes_and_versions() {
     for input in ["0", "-10", "3kk", "Inf", "oops", "1pp", "1nn"] {
         assert!(Kind::Resistor.parse_value(input).is_err());
     }
-    assert!(persistence::decode(r#"{"format":"cirtam","version":2,"circuit":{}}"#).is_err());
+    assert!(persistence::decode(r#"{"format":"cirtam","version":3,"circuit":{}}"#).is_err());
 }
 
 #[test]
-fn legacy_v1_and_cirmat_documents_are_rejected() {
+fn legacy_v1_v2_and_cirmat_documents_are_rejected() {
     let divider: serde_json::Value =
         serde_json::from_str(include_str!("../../../examples/divider.crtm")).unwrap();
 
-    let mut v1_explicit = divider.clone();
-    v1_explicit["version"] = 1.into();
-    assert!(persistence::decode(&v1_explicit.to_string())
-        .unwrap_err()
-        .contains("version 2"));
-
-    let mut v1_coord = v1_explicit.clone();
-    v1_coord["circuit"]
-        .as_object_mut()
-        .unwrap()
-        .remove("connections");
-    assert!(persistence::decode(&v1_coord.to_string())
-        .unwrap_err()
-        .contains("version 2"));
-
     for version in [1, 2] {
+        let mut old = divider.clone();
+        old["version"] = version.into();
+        let err = persistence::decode(&old.to_string()).unwrap_err();
+        assert!(err.contains(&format!("version {version}")), "{err}");
+        assert!(err.contains("version 3"), "{err}");
+    }
+
+    for version in [1, 2, 3] {
         let mut cirmat = divider.clone();
         cirmat["format"] = "cirmat".into();
         cirmat["version"] = version.into();
-        assert!(persistence::decode(&cirmat.to_string())
-            .unwrap_err()
-            .contains("Unsupported circuit file format or version"));
+        let err = persistence::decode(&cirmat.to_string()).unwrap_err();
+        assert!(err.contains("cirmat"), "{err}");
+        assert!(err.contains("version 3"), "{err}");
     }
 
-    for version in [0, 3] {
+    for version in [0, 4] {
         let mut other = divider.clone();
         other["version"] = version.into();
-        assert!(persistence::decode(&other.to_string())
-            .unwrap_err()
-            .contains("version 2"));
+        let err = persistence::decode(&other.to_string()).unwrap_err();
+        assert!(err.contains(&format!("version {version}")), "{err}");
+        assert!(err.contains("version 3"), "{err}");
     }
 
     let mut missing_connections = divider;
@@ -183,31 +167,33 @@ fn legacy_v1_and_cirmat_documents_are_rejected() {
         .as_object_mut()
         .unwrap()
         .remove("connections");
-    assert_eq!(
-        persistence::decode(&missing_connections.to_string()).unwrap_err(),
-        "Version 2 requires explicit connection records."
-    );
-    missing_connections["circuit"]["connections"] = serde_json::Value::Null;
-    assert_eq!(
-        persistence::decode(&missing_connections.to_string()).unwrap_err(),
-        "Version 2 requires explicit connection records."
-    );
+    assert!(persistence::decode(&missing_connections.to_string())
+        .unwrap_err()
+        .contains("missing field `connections`"));
 }
 
 #[test]
 fn unspecified_ratings_and_resistor_overloads_are_local() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-    assert!(circuit
-        .components
-        .iter()
-        .all(|c| c.ratings.power_watts.is_none() && c.ratings.tolerance_percent.is_none()));
+    assert!(circuit.components.iter().all(|c| match c.params {
+        ComponentParams::Resistor {
+            power_watts,
+            tolerance_percent,
+            ..
+        } => power_watts.is_none() && tolerance_percent.is_none(),
+        _ => true,
+    }));
     let nominal = solver::solve(&circuit).unwrap();
     assert!(nominal.diagnostics.is_empty());
     near(nominal.readings[1].resistor_power.unwrap(), 0.025);
     assert!(nominal.readings[3].resistor_power.is_none());
 
-    circuit.components[1].ratings.power_watts = Some(0.01);
-    circuit.components[1].ratings.tolerance_percent = Some(5.0);
+    circuit.components[1].params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: Some(5.0),
+        power_watts: Some(0.01),
+        actual_ohms: None,
+    };
     let result = solver::solve(&circuit).unwrap();
     assert_eq!(nominal.readings[1].voltage, result.readings[1].voltage);
     assert_eq!(nominal.readings[1].current, result.readings[1].current);
@@ -229,7 +215,12 @@ fn unspecified_ratings_and_resistor_overloads_are_local() {
 #[test]
 fn invalid_rating_and_disconnected_wire_both_have_locations() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-    circuit.components[1].ratings.tolerance_percent = Some(-1.0);
+    circuit.components[1].params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: Some(-1.0),
+        power_watts: None,
+        actual_ohms: None,
+    };
     let wire_index = circuit.wires.len();
     let mut alloc = circuit.connections.node_allocator();
     let [a, b] = [alloc.allocate().unwrap(), alloc.allocate().unwrap()];
@@ -249,7 +240,7 @@ fn invalid_rating_and_disconnected_wire_both_have_locations() {
 fn crossings_and_wire_interiors_do_not_join_explicit_nets() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
     let text = persistence::encode(&circuit).unwrap();
-    assert!(text.contains("\"version\": 2"));
+    assert!(text.contains("\"version\": 3"));
     assert_eq!(persistence::decode(&text).unwrap(), circuit);
 
     let index = circuit.wires.len();
@@ -273,8 +264,11 @@ fn independent_coincident_nodes_stay_separate_across_save_and_reopen() {
     let load = 1;
     let mut circuit =
         persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
-    assert_eq!(circuit.components[source].kind, Kind::Current);
-    assert_eq!(circuit.components[load].value, 1000.0);
+    assert_eq!(circuit.components[source].kind(), Kind::Current);
+    assert_eq!(
+        circuit.components[load].effective_resistance(),
+        Some(1000.0)
+    );
     near(
         solver::solve(&circuit).unwrap().readings[load]
             .current
@@ -289,10 +283,10 @@ fn independent_coincident_nodes_stay_separate_across_save_and_reopen() {
     links.terminals[source][0] = links.node_allocator().allocate().unwrap();
     assert_ne!(links.terminals[source][0], links.wires[1][0]);
 
-    let v2_text = persistence::encode(&circuit).unwrap();
-    let v2: serde_json::Value = serde_json::from_str(&v2_text).unwrap();
-    assert_eq!(v2["version"], 2);
-    let reopened = persistence::decode(&v2_text).unwrap();
+    let v3_text = persistence::encode(&circuit).unwrap();
+    let v3: serde_json::Value = serde_json::from_str(&v3_text).unwrap();
+    assert_eq!(v3["version"], 3);
+    let reopened = persistence::decode(&v3_text).unwrap();
     assert_eq!(reopened, circuit);
     let floating = solver::solve(&reopened)
         .unwrap_err()
@@ -319,7 +313,7 @@ fn empty_circuit_round_trips_and_invalid_connections_are_rejected() {
     wrong_terminal_count.connections.terminals.pop();
     assert!(persistence::decode(
         &serde_json::to_string(&serde_json::json!({
-            "format": "cirtam", "version": 2, "circuit": wrong_terminal_count
+            "format": "cirtam", "version": 3, "circuit": wrong_terminal_count
         }))
         .unwrap()
     )
@@ -352,17 +346,21 @@ fn empty_circuit_round_trips_and_invalid_connections_are_rejected() {
 #[test]
 fn stored_resistance_drives_dc_and_round_trips_without_resampling() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-    let resistor = &mut circuit.components[1];
-    resistor.ratings.tolerance_percent = Some(10.0);
     let actual: f64 = 1050.1234567890123;
-    resistor.actual_ohms = Some(actual);
-    let nominal_other = circuit.components[2].value;
+    circuit.components[1].params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: Some(10.0),
+        power_watts: None,
+        actual_ohms: Some(actual),
+    };
+    let nominal_other = circuit.components[2].effective_resistance().unwrap();
     let encoded = persistence::encode(&circuit).unwrap();
     let reopened = persistence::decode(&encoded).unwrap();
-    assert_eq!(
-        reopened.components[1].actual_ohms.unwrap().to_bits(),
-        actual.to_bits()
-    );
+    let reopened_actual = match reopened.components[1].params {
+        ComponentParams::Resistor { actual_ohms, .. } => actual_ohms.unwrap(),
+        _ => panic!("expected resistor"),
+    };
+    assert_eq!(reopened_actual.to_bits(), actual.to_bits());
 
     let current = 10.0 / (actual + nominal_other);
     for circuit in [&circuit, &reopened, &reopened] {
@@ -386,11 +384,13 @@ fn boundary_component_opens_for_repair_and_saves_once_terminals_fit() {
         .as_array_mut()
         .unwrap()
         .push(serde_json::json!({
-            "kind": "Resistor",
             "at": [GRID_LIMIT, 0],
             "rotation": 0,
             "label": "R_edge",
-            "value": 1000.0
+            "params": {
+                "kind": "Resistor",
+                "ohms": 1000.0
+            }
         }));
     document["circuit"]["connections"]["terminals"]
         .as_array_mut()
@@ -420,13 +420,21 @@ fn boundary_component_opens_for_repair_and_saves_once_terminals_fit() {
 #[test]
 fn resistor_tolerance_overflow_is_rejected_at_validation_and_save_boundaries() {
     let mut resistor = Component::new(Kind::Resistor, Point(0, 0));
-    resistor.value = 1.5e308;
-    resistor.ratings.tolerance_percent = Some(0.0);
+    resistor.params = ComponentParams::Resistor {
+        ohms: 1.5e308,
+        tolerance_percent: Some(0.0),
+        power_watts: None,
+        actual_ohms: None,
+    };
     resistor.validate_values().unwrap();
 
-    resistor.ratings.tolerance_percent = Some(50.0);
-    for actual in [None, Some(1.7e308)] {
-        resistor.actual_ohms = actual;
+    for actual_ohms in [None, Some(1.7e308)] {
+        resistor.params = ComponentParams::Resistor {
+            ohms: 1.5e308,
+            tolerance_percent: Some(50.0),
+            power_watts: None,
+            actual_ohms,
+        };
         let error = resistor.validate_values().unwrap_err();
         assert!(error.contains("exceeds the numeric range"), "{error}");
 

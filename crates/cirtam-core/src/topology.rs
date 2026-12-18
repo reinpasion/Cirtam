@@ -6,6 +6,7 @@ pub type Node = u64;
 pub const MAX_NODE_ID: Node = (1 << 63) - 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Connections {
     pub terminals: Vec<Vec<Node>>,
     pub wires: Vec<[Node; 2]>,
@@ -137,7 +138,7 @@ mod tests {
     fn imported_node_above_the_maximum_is_rejected() {
         let document = serde_json::json!({
             "format": "cirtam",
-            "version": 2,
+            "version": 3,
             "circuit": {
                 "components": [crate::circuit::Component::new(crate::circuit::Kind::Ground, Point(0, 0))],
                 "wires": [],

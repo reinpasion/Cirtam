@@ -1,6 +1,6 @@
 {
   "format": "cirtam",
-  "version": 2,
+  "version": 3,
   "circuit": {
     "connections": {
       "terminals": [
@@ -53,48 +53,52 @@
     },
     "components": [
       {
-        "kind": "StepVoltage",
         "at": [
           -6,
           0
         ],
         "rotation": 1,
         "label": "V1",
-        "value": 0.0,
-        "step": {
+        "params": {
+          "kind": "StepVoltage",
+          "initial_volts": 0.0,
           "final_volts": 10.0,
           "transition_seconds": 0.0
         }
       },
       {
-        "kind": "Resistor",
         "at": [
           -1,
           -2
         ],
         "rotation": 0,
         "label": "R1",
-        "value": 1000.0
+        "params": {
+          "kind": "Resistor",
+          "ohms": 1000.0
+        }
       },
       {
-        "kind": "Capacitor",
         "at": [
           4,
           0
         ],
         "rotation": 1,
         "label": "C1",
-        "value": 0.00001
+        "params": {
+          "kind": "Capacitor",
+          "farads": 0.00001
+        }
       },
       {
-        "kind": "Ground",
         "at": [
           0,
           6
         ],
         "rotation": 1,
-        "label": "",
-        "value": 0.0
+        "params": {
+          "kind": "Ground"
+        }
       }
     ],
     "wires": [

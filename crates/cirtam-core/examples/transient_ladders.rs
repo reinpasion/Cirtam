@@ -1,4 +1,4 @@
-use cirtam_core::circuit::{Circuit, Component, Kind, Point, StepSettings, Wire};
+use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
 use cirtam_core::transient::{TransientConfig, TransientState};
 use std::hint::black_box;
 use std::time::Instant;
@@ -11,11 +11,11 @@ const TRIALS: usize = 7;
 fn ladder(stages: i32) -> Circuit {
     let mut source = Component::new(Kind::StepVoltage, Point(0, 2));
     source.rotation = 1;
-    source.value = 0.0;
-    source.step = Some(StepSettings {
+    source.params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
         final_volts: 10.0,
         transition_seconds: 0.0,
-    });
+    };
     let mut ground = Component::new(Kind::Ground, Point(0, 10));
     ground.rotation = 1;
     let mut next_node = 0_u64;
@@ -42,10 +42,15 @@ fn ladder(stages: i32) -> Circuit {
     for stage in 1..=stages {
         let x = 12 * stage;
         let mut resistor = Component::new(Kind::Resistor, Point(x - 6, 0));
-        resistor.value = 1_000.0;
+        resistor.params = ComponentParams::Resistor {
+            ohms: 1_000.0,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
         let mut capacitor = Component::new(Kind::Capacitor, Point(x, 2));
         capacitor.rotation = 1;
-        capacitor.value = 10e-6;
+        capacitor.params = ComponentParams::Capacitor { farads: 10e-6 };
 
         let [r0, r1, c0, c1, bot] = [alloc(), alloc(), alloc(), alloc(), alloc()];
         circuit.wires.extend([

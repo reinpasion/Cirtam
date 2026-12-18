@@ -1,5 +1,5 @@
 use cirtam_core::{
-    circuit::{Circuit, Component, Kind, Point, Wire},
+    circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire},
     diagnostics::{Location, Severity},
     persistence, solver,
     topology::Connections,
@@ -16,7 +16,7 @@ fn series_capacitor() -> Circuit {
     let mut capacitor = Component::new(Kind::Capacitor, Point(4, 0));
     capacitor.rotation = 1;
     capacitor.label = "C1".into();
-    capacitor.value = 4.7e-6;
+    capacitor.params = ComponentParams::Capacitor { farads: 4.7e-6 };
     let mut ground = Component::new(Kind::Ground, Point(0, 6));
     ground.rotation = 1;
     let mut circuit = Circuit {
@@ -43,23 +43,29 @@ fn wired_capacitor_round_trips_with_values_geometry_and_terminal_ids() {
     let circuit = series_capacitor();
     let saved = persistence::encode(&circuit).unwrap();
     let document: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(document["version"], 2);
+    assert_eq!(document["version"], 3);
     let stored = &document["circuit"]["components"][1];
-    assert_eq!(stored["kind"], "Capacitor");
-    assert_eq!(stored["value"].as_f64(), Some(4.7e-6));
-    assert!(stored.get("ratings").is_none() && stored.get("actual_ohms").is_none());
+    assert_eq!(stored["params"]["kind"], "Capacitor");
+    assert_eq!(stored["params"]["farads"].as_f64(), Some(4.7e-6));
+    assert!(stored.get("kind").is_none() && stored.get("value").is_none());
 
     let reopened = persistence::decode(&saved).unwrap();
     assert_eq!(reopened, circuit);
     let capacitor = &reopened.components[1];
-    assert_eq!(capacitor.kind, Kind::Capacitor);
+    assert_eq!(capacitor.kind(), Kind::Capacitor);
     assert_eq!(
         (capacitor.at, capacitor.rotation, capacitor.label.as_str()),
         (Point(4, 0), 1, "C1")
     );
     assert_eq!(
-        capacitor.value.to_bits(),
-        circuit.components[1].value.to_bits()
+        match capacitor.params {
+            ComponentParams::Capacitor { farads } => farads.to_bits(),
+            _ => panic!("expected capacitor"),
+        },
+        match circuit.components[1].params {
+            ComponentParams::Capacitor { farads } => farads.to_bits(),
+            _ => panic!("expected capacitor"),
+        }
     );
     let before = &circuit.connections;
     let after = &reopened.connections;
@@ -88,31 +94,29 @@ fn saved_capacitor_circuits_explain_timed_transient_analysis_in_dc_solve() {
 #[test]
 fn invalid_capacitor_values_load_for_repair_but_cannot_be_saved() {
     let saved = persistence::encode(&series_capacitor()).unwrap();
-    for (field, value, expected) in [
-        ("value", json!(0), "Capacitance must be greater than zero"),
-        (
-            "value",
-            json!(-4.7e-6),
-            "Capacitance must be greater than zero",
-        ),
-        (
-            "ratings",
-            json!({"tolerance_percent": 5}),
-            "These ratings apply only to resistors",
-        ),
-        (
-            "actual_ohms",
-            json!(1000),
-            "A sampled resistance requires resistor tolerance",
-        ),
+    for (farads, expected) in [
+        (json!(0), "Capacitance must be greater than zero"),
+        (json!(-4.7e-6), "Capacitance must be greater than zero"),
     ] {
         let mut document: Value = serde_json::from_str(&saved).unwrap();
-        document["circuit"]["components"][1][field] = value;
+        document["circuit"]["components"][1]["params"]["farads"] = farads.clone();
         let circuit = persistence::decode(&document.to_string())
-            .unwrap_or_else(|error| panic!("{field} should load for repair: {error}"));
+            .unwrap_or_else(|error| panic!("{farads} should load for repair: {error}"));
         let error = persistence::encode(&circuit).unwrap_err();
-        assert!(error.starts_with("Capacitor: "), "{field}: {error}");
-        assert!(error.contains(expected), "{field}: {error}");
+        assert!(error.starts_with("Capacitor: "), "{farads}: {error}");
+        assert!(error.contains(expected), "{farads}: {error}");
+    }
+
+    for (field, value) in [
+        ("ratings", json!({"tolerance_percent": 5})),
+        ("actual_ohms", json!(1000)),
+    ] {
+        let mut document: Value = serde_json::from_str(&saved).unwrap();
+        document["circuit"]["components"][1]["params"][field] = value;
+        assert!(
+            persistence::decode(&document.to_string()).is_err(),
+            "{field} should be rejected on Capacitor params"
+        );
     }
 }
 
@@ -124,11 +128,11 @@ fn bundled_examples_round_trip_with_explicit_connections() {
         include_str!("../../../examples/rc-charge.crtm"),
     ] {
         let original: Value = serde_json::from_str(source).unwrap();
-        assert_eq!(original["version"], 2);
+        assert_eq!(original["version"], 3);
         let circuit = persistence::decode(source).unwrap();
         let saved = persistence::encode(&circuit).unwrap();
         let resaved: Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(resaved["version"], 2);
+        assert_eq!(resaved["version"], 3);
         assert_eq!(persistence::decode(&saved).unwrap(), circuit);
     }
 }
@@ -136,7 +140,7 @@ fn bundled_examples_round_trip_with_explicit_connections() {
 #[test]
 fn dc_solve_reports_invalid_capacitor_values_and_geometry_before_mode_error() {
     let mut bad_value = series_capacitor();
-    bad_value.components[1].value = -5.0;
+    bad_value.components[1].params = ComponentParams::Capacitor { farads: -5.0 };
     let diagnostics = solver::solve(&bad_value).unwrap_err();
     assert!(
         diagnostics.iter().any(|d| d.severity == Severity::Serious

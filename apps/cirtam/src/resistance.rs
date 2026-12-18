@@ -1,47 +1,51 @@
-use cirtam_core::circuit::{Component, Kind, Ratings};
+use cirtam_core::circuit::{Component, ComponentParams, Kind};
 
-pub fn edit_values(
+pub fn edit_resistor(
     component: &mut Component,
     nominal: f64,
-    ratings: Ratings,
+    power_watts: Option<f64>,
+    tolerance_percent: Option<f64>,
 ) -> Result<(), String> {
-    component.kind.check_value(nominal)?;
-    if component.kind != Kind::StepVoltage {
-        component.step = None;
-    }
-    if component.kind != Kind::Resistor {
-        component.value = nominal;
-        component.ratings = Ratings::default();
-        component.actual_ohms = None;
-        return Ok(());
-    }
+    let ComponentParams::Resistor {
+        ohms,
+        tolerance_percent: current_tol,
+        power_watts: current_power,
+        actual_ohms,
+    } = &mut component.params
+    else {
+        return Err("These ratings apply only to resistors.".into());
+    };
 
-    ratings.validate(component.kind)?;
-    let needs_sample = component.value != nominal
-        || component.ratings.tolerance_percent != ratings.tolerance_percent;
-    if needs_sample {
-        component.actual_ohms = sample(component.kind, nominal, ratings.tolerance_percent)?;
+    ComponentParams::validate_resistor_settings(nominal, tolerance_percent, power_watts)?;
+    if *ohms != nominal || *current_tol != tolerance_percent {
+        *actual_ohms = sample(nominal, tolerance_percent)?;
     }
-    component.value = nominal;
-    component.ratings = ratings;
+    *ohms = nominal;
+    *current_power = power_watts;
+    *current_tol = tolerance_percent;
     Ok(())
 }
 
 pub fn resample(component: &mut Component) -> Result<(), String> {
-    component.ratings.validate(component.kind)?;
-    component.actual_ohms = sample(
-        component.kind,
-        component.value,
-        component.ratings.tolerance_percent,
-    )?;
+    let ComponentParams::Resistor {
+        ohms,
+        tolerance_percent,
+        power_watts,
+        actual_ohms,
+    } = &mut component.params
+    else {
+        return Ok(());
+    };
+    ComponentParams::validate_resistor_settings(*ohms, *tolerance_percent, *power_watts)?;
+    *actual_ohms = sample(*ohms, *tolerance_percent)?;
     Ok(())
 }
 
-fn sample(kind: Kind, nominal: f64, tolerance: Option<f64>) -> Result<Option<f64>, String> {
-    let Some(tolerance) = tolerance.filter(|_| kind == Kind::Resistor) else {
+fn sample(nominal: f64, tolerance: Option<f64>) -> Result<Option<f64>, String> {
+    let Some(tolerance) = tolerance else {
         return Ok(None);
     };
-    kind.check_value(nominal)?;
+    Kind::Resistor.check_value(nominal)?;
     if tolerance == 0.0 {
         return Ok(Some(nominal));
     }

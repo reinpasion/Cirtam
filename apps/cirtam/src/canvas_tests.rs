@@ -199,8 +199,14 @@ fn only_two_clicks_on_the_same_value_focus_its_editor() {
         vec![key(Key::A, Modifiers::COMMAND), Event::Text("2200".into())],
     );
     desktop_frame(&ctx, &mut editor, vec![key(Key::Enter, Modifiers::NONE)]);
-    assert_eq!(editor.circuit.components[0].value, 1000.0);
-    assert_eq!(editor.circuit.components[1].value, 2200.0);
+    assert_eq!(
+        editor.circuit.components[0].effective_resistance(),
+        Some(1000.0)
+    );
+    assert_eq!(
+        editor.circuit.components[1].effective_resistance(),
+        Some(2200.0)
+    );
 }
 
 #[test]
@@ -467,8 +473,11 @@ fn capacitor_wiring_follows_terminal_identity_through_rotation_move_and_undo() {
     let center = desktop_frame(&ctx, &mut editor, vec![]);
     desktop_click(&ctx, &mut editor, center);
     desktop_frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
-    assert_eq!(editor.circuit.components[2].kind, Kind::Capacitor);
-    assert_eq!(editor.circuit.components[2].value, 1e-5);
+    assert_eq!(editor.circuit.components[2].kind(), Kind::Capacitor);
+    assert_eq!(
+        editor.circuit.components[2].params,
+        cirtam_core::circuit::ComponentParams::Capacitor { farads: 1e-5 }
+    );
     let placed = editor.circuit.clone();
 
     // Wire each capacitor terminal to its own ground symbol.

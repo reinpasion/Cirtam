@@ -15,7 +15,7 @@ impl Point {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Resistor,
     Capacitor,
@@ -83,11 +83,6 @@ impl Kind {
         if self == Self::Capacitor && value <= 0.0 {
             return Err("Capacitance must be greater than zero.".into());
         }
-        if matches!(self, Self::Ground | Self::Ammeter | Self::Voltmeter) && value != 0.0 {
-            return Err(
-                "The stored value must be zero. Open Details and click Apply to repair it.".into(),
-            );
-        }
         Ok(())
     }
 
@@ -138,143 +133,219 @@ fn parse_si(input: &str) -> Option<f64> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct StepSettings {
-    pub final_volts: f64,
-    pub transition_seconds: f64,
+#[serde(tag = "kind", deny_unknown_fields)]
+pub enum ComponentParams {
+    Resistor {
+        ohms: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tolerance_percent: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        power_watts: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actual_ohms: Option<f64>,
+    },
+    Capacitor {
+        farads: f64,
+    },
+    Voltage {
+        volts: f64,
+    },
+    StepVoltage {
+        initial_volts: f64,
+        final_volts: f64,
+        transition_seconds: f64,
+    },
+    Current {
+        amperes: f64,
+    },
+    Ground {},
+    Voltmeter {},
+    Ammeter {},
 }
 
-impl Default for StepSettings {
-    fn default() -> Self {
-        Self {
-            final_volts: 10.0,
-            transition_seconds: 0.0,
+impl ComponentParams {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Self::Resistor { .. } => Kind::Resistor,
+            Self::Capacitor { .. } => Kind::Capacitor,
+            Self::Voltage { .. } => Kind::Voltage,
+            Self::StepVoltage { .. } => Kind::StepVoltage,
+            Self::Current { .. } => Kind::Current,
+            Self::Ground {} => Kind::Ground,
+            Self::Voltmeter {} => Kind::Voltmeter,
+            Self::Ammeter {} => Kind::Ammeter,
         }
     }
-}
 
-impl StepSettings {
-    pub fn validate(self) -> Result<(), String> {
-        if !self.final_volts.is_finite() {
-            return Err("Final voltage must be finite.".into());
+    pub fn default_for(kind: Kind) -> Self {
+        match kind {
+            Kind::Resistor => Self::Resistor {
+                ohms: kind.default_value(),
+                tolerance_percent: None,
+                power_watts: None,
+                actual_ohms: None,
+            },
+            Kind::Capacitor => Self::Capacitor {
+                farads: kind.default_value(),
+            },
+            Kind::Voltage => Self::Voltage {
+                volts: kind.default_value(),
+            },
+            Kind::StepVoltage => Self::StepVoltage {
+                initial_volts: kind.default_value(),
+                final_volts: 10.0,
+                transition_seconds: 0.0,
+            },
+            Kind::Current => Self::Current {
+                amperes: kind.default_value(),
+            },
+            Kind::Ground => Self::Ground {},
+            Kind::Voltmeter => Self::Voltmeter {},
+            Kind::Ammeter => Self::Ammeter {},
         }
-        if !self.transition_seconds.is_finite() || self.transition_seconds < 0.0 {
-            return Err("Transition time must be finite and zero or greater.".into());
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Component {
-    #[serde(default, skip_serializing_if = "Ratings::is_empty")]
-    pub ratings: Ratings,
-    pub kind: Kind,
-    pub at: Point,
-    pub rotation: u8,
-    pub label: String,
-    pub value: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub step: Option<StepSettings>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub actual_ohms: Option<f64>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub struct Ratings {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub power_watts: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub tolerance_percent: Option<f64>,
-}
-
-impl Ratings {
-    fn is_empty(&self) -> bool {
-        self.power_watts.is_none() && self.tolerance_percent.is_none()
     }
 
-    pub fn validate(self, kind: Kind) -> Result<(), String> {
-        if kind != Kind::Resistor && !self.is_empty() {
-            return Err("These ratings apply only to resistors.".into());
+    pub fn live_dc_source_value(&self) -> Option<f64> {
+        match *self {
+            Self::Voltage { volts } => Some(volts),
+            Self::Current { amperes } => Some(amperes),
+            _ => None,
         }
-        if self
-            .power_watts
-            .is_some_and(|watts| !watts.is_finite() || watts <= 0.0)
-        {
+    }
+
+    pub fn set_live_dc_source_value(&mut self, value: f64) -> Result<bool, String> {
+        if !value.is_finite() {
+            return Err("Enter a finite value.".into());
+        }
+        match self {
+            Self::Voltage { volts } => {
+                let changed = *volts != value;
+                *volts = value;
+                Ok(changed)
+            }
+            Self::Current { amperes } => {
+                let changed = *amperes != value;
+                *amperes = value;
+                Ok(changed)
+            }
+            _ => {
+                Err("Only independent DC source values can be edited during Live sampling.".into())
+            }
+        }
+    }
+
+    pub fn validate_resistor_settings(
+        ohms: f64,
+        tolerance_percent: Option<f64>,
+        power_watts: Option<f64>,
+    ) -> Result<(), String> {
+        Kind::Resistor.check_value(ohms)?;
+        if power_watts.is_some_and(|watts| !watts.is_finite() || watts <= 0.0) {
             return Err("Power rating must be a finite number greater than zero.".into());
         }
-        if self
-            .tolerance_percent
-            .is_some_and(|percent| !(0.0..=100.0).contains(&percent))
-        {
+        if tolerance_percent.is_some_and(|percent| !(0.0..=100.0).contains(&percent)) {
             return Err("Tolerance must be between 0 and 100 percent.".into());
         }
-        Ok(())
-    }
-}
-
-impl Component {
-    pub fn validate_values(&self) -> Result<(), String> {
-        self.kind.check_value(self.value)?;
-        self.ratings.validate(self.kind)?;
-        if let Some(tolerance_percent) = self.ratings.tolerance_percent {
-            let upper = self.value * (1.0 + tolerance_percent / 100.0);
+        if let Some(percent) = tolerance_percent {
+            let upper = ohms * (1.0 + percent / 100.0);
             if !upper.is_finite() {
                 return Err("The resistance tolerance range exceeds the numeric range.".into());
             }
         }
-        if self.kind == Kind::StepVoltage {
-            self.step
-                .ok_or(
-                    "A step voltage source requires final voltage and transition time. \
-                     Open Details and click Apply to repair it.",
-                )?
-                .validate()?;
-        } else if self.step.is_some() {
-            return Err("Step settings apply only to step voltage sources. \
-                 Open Details and click Apply to remove them."
-                .into());
-        }
-        if let Some(actual) = self.actual_ohms {
-            let tolerance = self
-                .ratings
-                .tolerance_percent
-                .filter(|_| self.kind == Kind::Resistor)
-                .ok_or("A sampled resistance requires resistor tolerance.")?
-                / 100.0;
-            if !actual.is_finite()
-                || actual <= 0.0
-                || actual < self.value * (1.0 - tolerance)
-                || actual > self.value * (1.0 + tolerance)
-            {
-                return Err(
-                    "The stored actual resistance must be positive and within tolerance.".into(),
-                );
-            }
-        }
         Ok(())
     }
 
-    pub fn effective_resistance(&self) -> f64 {
-        self.actual_ohms.unwrap_or(self.value)
+    pub fn validate(&self) -> Result<(), String> {
+        match *self {
+            Self::Resistor {
+                ohms,
+                tolerance_percent,
+                power_watts,
+                actual_ohms,
+            } => {
+                Self::validate_resistor_settings(ohms, tolerance_percent, power_watts)?;
+                if let Some(actual) = actual_ohms {
+                    let tolerance = tolerance_percent
+                        .ok_or("A sampled resistance requires resistor tolerance.")?
+                        / 100.0;
+                    if !actual.is_finite()
+                        || actual <= 0.0
+                        || actual < ohms * (1.0 - tolerance)
+                        || actual > ohms * (1.0 + tolerance)
+                    {
+                        return Err(
+                            "The stored actual resistance must be positive and within tolerance."
+                                .into(),
+                        );
+                    }
+                }
+                Ok(())
+            }
+            Self::Capacitor { farads } => Kind::Capacitor.check_value(farads),
+            Self::Voltage { volts } => Kind::Voltage.check_value(volts),
+            Self::StepVoltage {
+                initial_volts,
+                final_volts,
+                transition_seconds,
+            } => {
+                if !initial_volts.is_finite() {
+                    return Err("Enter a finite value.".into());
+                }
+                if !final_volts.is_finite() {
+                    return Err("Final voltage must be finite.".into());
+                }
+                if !transition_seconds.is_finite() || transition_seconds < 0.0 {
+                    return Err("Transition time must be finite and zero or greater.".into());
+                }
+                Ok(())
+            }
+            Self::Current { amperes } => Kind::Current.check_value(amperes),
+            Self::Ground {} | Self::Voltmeter {} | Self::Ammeter {} => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Component {
+    pub at: Point,
+    pub rotation: u8,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
+    pub params: ComponentParams,
+}
+
+impl Component {
+    pub fn kind(&self) -> Kind {
+        self.params.kind()
+    }
+
+    pub fn validate_values(&self) -> Result<(), String> {
+        self.params.validate()
+    }
+
+    pub fn effective_resistance(&self) -> Option<f64> {
+        match self.params {
+            ComponentParams::Resistor {
+                ohms, actual_ohms, ..
+            } => Some(actual_ohms.unwrap_or(ohms)),
+            _ => None,
+        }
     }
 
     pub fn new(kind: Kind, at: Point) -> Self {
         Self {
-            kind,
-            ratings: Ratings::default(),
             at,
             rotation: 0,
             label: String::new(),
-            value: kind.default_value(),
-            step: (kind == Kind::StepVoltage).then(StepSettings::default),
-            actual_ohms: None,
+            params: ComponentParams::default_for(kind),
         }
     }
 
     pub fn terminal(&self, index: usize) -> Point {
         let direction =
             [Point(1, 0), Point(0, 1), Point(-1, 0), Point(0, -1)][usize::from(self.rotation % 4)];
-        let distance = if self.kind == Kind::Ground || index == 0 {
+        let distance = if self.kind() == Kind::Ground || index == 0 {
             -2
         } else {
             2
@@ -284,7 +355,7 @@ impl Component {
     }
 
     pub fn terminals(&self) -> impl Iterator<Item = Point> + '_ {
-        (0..if self.kind == Kind::Ground { 1 } else { 2 }).map(|i| self.terminal(i))
+        (0..if self.kind() == Kind::Ground { 1 } else { 2 }).map(|i| self.terminal(i))
     }
 
     pub fn terminals_within_grid(&self) -> bool {
@@ -313,6 +384,7 @@ impl Wire {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Circuit {
     pub connections: crate::topology::Connections,
     pub components: Vec<Component>,
@@ -326,12 +398,12 @@ impl Circuit {
             if !component.terminals_within_grid() {
                 return Err(format!(
                     "{}: Component terminals must stay within the grid. Move or rotate it inward before saving.",
-                    component.kind.name()
+                    component.kind().name()
                 ));
             }
             component
                 .validate_values()
-                .map_err(|error| format!("{}: {error}", component.kind.name()))?;
+                .map_err(|error| format!("{}: {error}", component.kind().name()))?;
         }
         Ok(())
     }

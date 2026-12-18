@@ -689,14 +689,18 @@ pub fn paste(circuit: &mut Circuit, copy: &Circuit) -> Result<HashSet<Item>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cirtam_core::{circuit::Kind, persistence, topology::MAX_NODE_ID};
+    use cirtam_core::{
+        circuit::{ComponentParams, Kind},
+        persistence,
+        topology::MAX_NODE_ID,
+    };
 
     fn imported_max_ground() -> Circuit {
         let fixture = format!(
             r#"{{
-            "format": "cirtam", "version": 2,
+            "format": "cirtam", "version": 3,
             "circuit": {{
-                "components": [{{"kind":"Ground","at":[0,0],"rotation":0,"label":"","value":0}}],
+                "components": [{{"at":[0,0],"rotation":0,"params":{{"kind":"Ground"}}}}],
                 "wires": [],
                 "connections": {{"terminals":[[{MAX_NODE_ID}]],"wires":[]}}
             }}
@@ -1145,7 +1149,7 @@ mod tests {
         let mut circuit = imported_max_ground();
         let mut capacitor = Component::new(Kind::Capacitor, Point(6, 0));
         capacitor.rotation = 1;
-        capacitor.value = 2.2e-7;
+        capacitor.params = ComponentParams::Capacitor { farads: 2.2e-7 };
         add_component(&mut circuit, capacitor).unwrap();
         let from = circuit.components[0].terminal(0);
         let to = circuit.components[1].terminal(1);
@@ -1162,7 +1166,13 @@ mod tests {
         assert_round_trip(&circuit);
         let reopened = persistence::decode(&persistence::encode(&circuit).unwrap()).unwrap();
         assert_eq!(reopened.components[1].rotation, 1);
-        assert_eq!(reopened.components[1].value.to_bits(), 2.2e-7_f64.to_bits());
+        assert_eq!(
+            match reopened.components[1].params {
+                ComponentParams::Capacitor { farads } => farads.to_bits(),
+                _ => panic!("expected capacitor"),
+            },
+            2.2e-7_f64.to_bits()
+        );
         assert_eq!(reopened.connections, circuit.connections);
     }
 

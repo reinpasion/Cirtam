@@ -1,5 +1,5 @@
 use cirtam_core::{
-    circuit::{parse_seconds, Circuit, Kind, StepSettings},
+    circuit::{parse_seconds, Circuit, ComponentParams, Kind},
     diagnostics::{Location, Severity},
     persistence, solver,
 };
@@ -10,12 +10,11 @@ const CURRENT_LOAD: &str = include_str!("../../../examples/current-load.crtm");
 
 fn step_circuit() -> Circuit {
     let mut circuit = persistence::decode(DIVIDER).unwrap();
-    circuit.components[0].kind = Kind::StepVoltage;
-    circuit.components[0].value = 0.0;
-    circuit.components[0].step = Some(StepSettings {
+    circuit.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
         final_volts: 10.0,
         transition_seconds: 0.0,
-    });
+    };
     circuit
 }
 
@@ -58,33 +57,23 @@ fn step_settings_reject_nonfinite_and_negative_values_at_file_boundaries() {
     let circuit = step_circuit();
     circuit.validate().unwrap();
 
-    for (final_volts, transition_seconds) in [
-        (f64::NAN, 0.0),
-        (f64::INFINITY, 0.0),
-        (10.0, -1e-6),
-        (10.0, f64::NAN),
-        (10.0, f64::INFINITY),
+    for (initial_volts, final_volts, transition_seconds) in [
+        (f64::NAN, 10.0, 0.0),
+        (0.0, f64::NAN, 0.0),
+        (0.0, f64::INFINITY, 0.0),
+        (0.0, 10.0, -1e-6),
+        (0.0, 10.0, f64::NAN),
+        (0.0, 10.0, f64::INFINITY),
     ] {
         let mut invalid = circuit.clone();
-        invalid.components[0].step = Some(StepSettings {
+        invalid.components[0].params = ComponentParams::StepVoltage {
+            initial_volts,
             final_volts,
             transition_seconds,
-        });
+        };
         let error = persistence::encode(&invalid).unwrap_err();
         assert!(error.starts_with("Step voltage source: "), "{error}");
     }
-
-    let mut missing = circuit;
-    missing.components[0].step = None;
-    assert!(persistence::encode(&missing)
-        .unwrap_err()
-        .contains("requires final voltage and transition time"));
-
-    let mut misplaced = persistence::decode(CURRENT_LOAD).unwrap();
-    misplaced.components[0].step = Some(StepSettings::default());
-    assert!(persistence::encode(&misplaced)
-        .unwrap_err()
-        .contains("Step settings apply only to step voltage sources"));
 }
 
 #[test]
@@ -92,45 +81,54 @@ fn step_voltage_source_saves_and_reopens_with_geometry_connections_and_settings(
     let circuit = step_circuit();
     let saved = persistence::encode(&circuit).unwrap();
     let document: Value = serde_json::from_str(&saved).unwrap();
-    assert_eq!(document["version"], 2);
+    assert_eq!(document["version"], 3);
     let stored = &document["circuit"]["components"][0];
-    assert_eq!(stored["kind"], "StepVoltage");
-    assert_eq!(stored["value"].as_f64(), Some(0.0));
-    assert_eq!(stored["step"]["final_volts"].as_f64(), Some(10.0));
-    assert_eq!(stored["step"]["transition_seconds"].as_f64(), Some(0.0));
+    assert_eq!(stored["params"]["kind"], "StepVoltage");
+    assert_eq!(stored["params"]["initial_volts"].as_f64(), Some(0.0));
+    assert_eq!(stored["params"]["final_volts"].as_f64(), Some(10.0));
+    assert_eq!(stored["params"]["transition_seconds"].as_f64(), Some(0.0));
 
     let reopened = persistence::decode(&saved).unwrap();
     assert_eq!(reopened, circuit);
-    assert_eq!(reopened.components[0].step, circuit.components[0].step);
+    assert_eq!(reopened.components[0].params, circuit.components[0].params);
     assert_eq!(reopened.connections, circuit.connections);
     assert_eq!(persistence::encode(&reopened).unwrap(), saved);
 }
 
 #[test]
-fn older_documents_keep_working_and_malformed_step_settings_load_for_repair() {
+fn non_step_documents_and_malformed_step_settings_behave_as_expected() {
     for source in [DIVIDER, CURRENT_LOAD] {
         let circuit = persistence::decode(source).unwrap();
         assert!(circuit
             .components
             .iter()
-            .all(|component| component.step.is_none()));
-        assert!(!persistence::encode(&circuit).unwrap().contains("\"step\""));
+            .all(|component| component.kind() != Kind::StepVoltage));
+        assert!(!persistence::encode(&circuit)
+            .unwrap()
+            .contains("StepVoltage"));
     }
 
     let mut document: Value = serde_json::from_str(DIVIDER).unwrap();
     document["circuit"]["components"][0] = json!({
-        "kind": "StepVoltage",
         "at": [-6, 0],
         "rotation": 1,
         "label": "V1",
-        "value": 0,
-        "step": {"final_volts": 10, "transition_seconds": -1}
+        "params": {
+            "kind": "StepVoltage",
+            "initial_volts": 0,
+            "final_volts": 10,
+            "transition_seconds": -1
+        }
     });
     let malformed = persistence::decode(&document.to_string()).unwrap();
-    assert_eq!(malformed.components[0].kind, Kind::StepVoltage);
+    assert_eq!(malformed.components[0].kind(), Kind::StepVoltage);
     assert_eq!(
-        malformed.components[0].step.unwrap().transition_seconds,
-        -1.0
+        malformed.components[0].params,
+        ComponentParams::StepVoltage {
+            initial_volts: 0.0,
+            final_volts: 10.0,
+            transition_seconds: -1.0,
+        }
     );
     assert!(persistence::encode(&malformed)
         .unwrap_err()
@@ -187,23 +185,12 @@ fn step_voltage_sources_explain_timed_transient_analysis_while_dc_sources_still_
 
 #[test]
 fn dc_solve_and_inspector_report_invalid_transient_values_before_mode_error() {
-    let mut missing_step = step_circuit();
-    missing_step.components[0].step = None;
-    let diagnostics = solver::solve(&missing_step).unwrap_err();
-    assert!(
-        diagnostics.iter().any(|d| d.severity == Severity::Serious
-            && d.location == Some(Location::Component(0))
-            && d.message
-                .contains("requires final voltage and transition time")),
-        "{diagnostics:?}"
-    );
-
     let mut negative_transition = step_circuit();
-    negative_transition.components[0]
-        .step
-        .as_mut()
-        .unwrap()
-        .transition_seconds = -1.0;
+    negative_transition.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
+        final_volts: 10.0,
+        transition_seconds: -1.0,
+    };
     let diagnostics = solver::solve(&negative_transition).unwrap_err();
     assert!(
         diagnostics.iter().any(|d| d.severity == Severity::Serious
@@ -215,11 +202,13 @@ fn dc_solve_and_inspector_report_invalid_transient_values_before_mode_error() {
 
     let mut document: Value = serde_json::from_str(DIVIDER).unwrap();
     document["circuit"]["components"][1] = json!({
-        "kind": "Capacitor",
         "at": [-1, -5],
         "rotation": 0,
         "label": "C1",
-        "value": -5.0
+        "params": {
+            "kind": "Capacitor",
+            "farads": -5.0
+        }
     });
     let path = std::env::temp_dir().join(format!(
         "cirtam-inspect-bad-cap-{}.crtm",

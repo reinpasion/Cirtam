@@ -1,6 +1,6 @@
 {
   "format": "cirtam",
-  "version": 2,
+  "version": 3,
   "circuit": {
     "connections": {
       "terminals": [
@@ -83,64 +83,72 @@
     },
     "components": [
       {
-        "kind": "Voltage",
         "at": [
           -6,
           0
         ],
         "rotation": 1,
         "label": "V1",
-        "value": 10
+        "params": {
+          "kind": "Voltage",
+          "volts": 10
+        }
       },
       {
-        "kind": "Resistor",
         "at": [
           -1,
           -5
         ],
         "rotation": 0,
         "label": "R1",
-        "value": 1000
+        "params": {
+          "kind": "Resistor",
+          "ohms": 1000
+        }
       },
       {
-        "kind": "Resistor",
         "at": [
           7,
           0
         ],
         "rotation": 1,
         "label": "R2",
-        "value": 1000
+        "params": {
+          "kind": "Resistor",
+          "ohms": 1000
+        }
       },
       {
-        "kind": "Ammeter",
         "at": [
           4,
           5
         ],
         "rotation": 2,
         "label": "A1",
-        "value": 0
+        "params": {
+          "kind": "Ammeter"
+        }
       },
       {
-        "kind": "Voltmeter",
         "at": [
           11,
           0
         ],
         "rotation": 1,
         "label": "VM1",
-        "value": 0
+        "params": {
+          "kind": "Voltmeter"
+        }
       },
       {
-        "kind": "Ground",
         "at": [
           -2,
           7
         ],
         "rotation": 1,
-        "label": "",
-        "value": 0
+        "params": {
+          "kind": "Ground"
+        }
       }
     ],
     "wires": [

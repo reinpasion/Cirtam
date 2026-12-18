@@ -1,6 +1,6 @@
 {
   "format": "cirtam",
-  "version": 2,
+  "version": 3,
   "circuit": {
     "connections": {
       "terminals": [
@@ -45,34 +45,38 @@
     },
     "components": [
       {
-        "kind": "Current",
         "at": [
           -4,
           0
         ],
         "rotation": 3,
         "label": "I1",
-        "value": 0.002
+        "params": {
+          "kind": "Current",
+          "amperes": 0.002
+        }
       },
       {
-        "kind": "Resistor",
         "at": [
           4,
           0
         ],
         "rotation": 1,
         "label": "R1",
-        "value": 1000
+        "params": {
+          "kind": "Resistor",
+          "ohms": 1000
+        }
       },
       {
-        "kind": "Ground",
         "at": [
           0,
           6
         ],
         "rotation": 1,
-        "label": "",
-        "value": 0
+        "params": {
+          "kind": "Ground"
+        }
       }
     ],
     "wires": [

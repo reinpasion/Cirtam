@@ -37,7 +37,7 @@ fn transient_circuit(circuit: &Circuit) -> bool {
     circuit
         .components
         .iter()
-        .any(|part| matches!(part.kind, Kind::Capacitor | Kind::StepVoltage))
+        .any(|part| matches!(part.kind(), Kind::Capacitor | Kind::StepVoltage))
 }
 
 pub struct Settings {
@@ -280,7 +280,7 @@ impl Run {
         } else {
             Analysis::Dc
         };
-        let component_kinds = circuit.components.iter().map(|part| part.kind).collect();
+        let component_kinds = circuit.components.iter().map(|part| part.kind()).collect();
         let (commands, rx) = mpsc::channel();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&mailbox);
@@ -689,8 +689,7 @@ fn worker(
             Runner::Dc { circuit, cached } => {
                 for (index, value) in run.edits.drain() {
                     let part = &mut circuit.components[index];
-                    if part.value != value {
-                        part.value = value;
+                    if part.params.set_live_dc_source_value(value).unwrap_or(false) {
                         *cached = None;
                     }
                 }
@@ -768,6 +767,7 @@ fn worker(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cirtam_core::circuit::ComponentParams;
     use cirtam_core::persistence;
 
     fn divider() -> Circuit {
@@ -933,7 +933,13 @@ mod tests {
         run.queue_source(0, 20.0).unwrap();
         run.poll();
         let paused = run.snapshot.latest.as_ref().unwrap();
-        assert_eq!((paused.step, paused.circuit.components[0].value), (0, 10.0));
+        assert_eq!(
+            (
+                paused.step,
+                paused.circuit.components[0].params.live_dc_source_value()
+            ),
+            (0, Some(10.0))
+        );
 
         run.resume();
         await_snapshot(&mut run, |snapshot| {
@@ -944,9 +950,15 @@ mod tests {
         });
         let resumed = run.snapshot.latest.as_ref().unwrap();
         assert_eq!((resumed.step, resumed.time), (1, 60.0));
-        assert_eq!(resumed.circuit.components[0].value, 20.0);
+        assert_eq!(
+            resumed.circuit.components[0].params.live_dc_source_value(),
+            Some(20.0)
+        );
         assert!((resumed.solution.readings[4].voltage - 10.0).abs() < 1e-10);
-        assert_eq!(design.components[0].value, 10.0);
+        assert_eq!(
+            design.components[0].params.live_dc_source_value(),
+            Some(10.0)
+        );
 
         let old_mailbox = Arc::clone(&run.mailbox);
         drop(run);
@@ -957,9 +969,11 @@ mod tests {
             (
                 restarted.step,
                 restarted.time,
-                restarted.circuit.components[0].value
+                restarted.circuit.components[0]
+                    .params
+                    .live_dc_source_value()
             ),
-            (0, 0.0, 10.0)
+            (0, 0.0, Some(10.0))
         );
         wait_until(|| Arc::strong_count(&old_mailbox) == 1);
     }
@@ -983,7 +997,10 @@ mod tests {
             snapshot.latest.as_ref().unwrap().step == 1
         });
         let sample = run.snapshot.latest.as_ref().unwrap();
-        assert_eq!(sample.circuit.components[0].value, 4e-3);
+        assert_eq!(
+            sample.circuit.components[0].params.live_dc_source_value(),
+            Some(4e-3)
+        );
         assert!((sample.solution.readings[1].current.unwrap() - 4e-3).abs() < 1e-12);
     }
 
@@ -1122,7 +1139,7 @@ mod tests {
     fn live_transient_history_rolls_while_the_clock_and_charge_keep_advancing() {
         let mut circuit = rc_reference();
         // Keep charging measurably throughout a long, unpaced run.
-        circuit.components[2].value = 1.0;
+        circuit.components[2].params = ComponentParams::Capacitor { farads: 1.0 };
         let settings = Settings {
             mode: Mode::Live,
             timestep: 0.1e-3,
@@ -1167,9 +1184,7 @@ mod tests {
     #[test]
     fn transient_runs_reject_live_edits_even_for_dc_sources() {
         let mut circuit = rc_reference();
-        circuit.components[0].kind = Kind::Voltage;
-        circuit.components[0].value = 10.0;
-        circuit.components[0].step = None;
+        circuit.components[0].params = ComponentParams::Voltage { volts: 10.0 };
         for mode in [Mode::Timed, Mode::Live] {
             let settings = Settings {
                 mode,
@@ -1235,11 +1250,11 @@ mod tests {
     fn timed_rc_samples_match_the_schedule_source_and_capacitor_recurrence() {
         for (timestep, transition, steps) in [(0.3, 1.0, 4), (0.1, 1.0, 10), (0.1, 0.5, 10)] {
             let mut circuit = rc_reference();
-            circuit.components[0]
-                .step
-                .as_mut()
-                .unwrap()
-                .transition_seconds = transition;
+            circuit.components[0].params = ComponentParams::StepVoltage {
+                initial_volts: 0.0,
+                final_volts: 10.0,
+                transition_seconds: transition,
+            };
             let settings = Settings {
                 timestep,
                 end: 1.0,
@@ -1350,7 +1365,7 @@ mod tests {
     #[test]
     fn failed_transient_step_before_save_window_reports_diagnostics_and_attempted_time() {
         let mut circuit = rc_reference();
-        circuit.components[2].value = f64::MAX;
+        circuit.components[2].params = ComponentParams::Capacitor { farads: f64::MAX };
         let settings = Settings {
             timestep: 1e-3,
             end: 2e-3,
@@ -1376,7 +1391,12 @@ mod tests {
         use cirtam_core::diagnostics::{Location, Severity};
 
         let mut circuit = rc_reference();
-        circuit.components[1].ratings.power_watts = Some(0.075);
+        circuit.components[1].params = ComponentParams::Resistor {
+            ohms: 1000.0,
+            tolerance_percent: None,
+            power_watts: Some(0.075),
+            actual_ohms: None,
+        };
 
         let first_step = Settings {
             timestep: 1e-3,

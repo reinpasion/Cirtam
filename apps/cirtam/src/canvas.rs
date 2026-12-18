@@ -1,7 +1,7 @@
 use crate::app::{display_metric, Editor, Item, Tool};
 use crate::wiring::{self, Target};
 use cirtam_core::{
-    circuit::{Circuit, Component, Kind, Point, Wire},
+    circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire},
     diagnostics::{Location, Severity},
 };
 use eframe::egui::{
@@ -131,7 +131,7 @@ impl Transform {
 fn component_bounds(t: Transform, c: &Component, delta: Point) -> Rect {
     let at = t.screen(c.at.offset(delta));
     let a = t.screen(c.terminal(0).offset(delta));
-    let b = if c.kind == Kind::Ground {
+    let b = if c.kind() == Kind::Ground {
         at
     } else {
         t.screen(c.terminal(1).offset(delta))
@@ -144,20 +144,24 @@ fn wire_bounds(t: Transform, w: Wire) -> Rect {
 }
 
 fn caption(c: &Component) -> String {
-    let value = if c.kind == Kind::StepVoltage {
-        Some(match c.step {
-            Some(step) => format!(
-                "{}→{} V · {} s",
-                display_metric(c.value),
-                display_metric(step.final_volts),
-                display_metric(step.transition_seconds)
-            ),
-            None => format!("{} V · step settings missing", display_metric(c.value)),
-        })
-    } else {
-        c.kind
-            .unit()
-            .map(|unit| format!("{} {unit}", display_metric(c.value)))
+    let value = match c.params {
+        ComponentParams::Resistor { ohms, .. } => Some(format!("{} Ω", display_metric(ohms))),
+        ComponentParams::Capacitor { farads } => Some(format!("{} F", display_metric(farads))),
+        ComponentParams::Voltage { volts } => Some(format!("{} V", display_metric(volts))),
+        ComponentParams::StepVoltage {
+            initial_volts,
+            final_volts,
+            transition_seconds,
+        } => Some(format!(
+            "{}→{} V · {} s",
+            display_metric(initial_volts),
+            display_metric(final_volts),
+            display_metric(transition_seconds)
+        )),
+        ComponentParams::Current { amperes } => Some(format!("{} A", display_metric(amperes))),
+        ComponentParams::Ground {}
+        | ComponentParams::Voltmeter {}
+        | ComponentParams::Ammeter {} => None,
     };
     match (c.label.is_empty(), value) {
         (true, Some(value)) => value,
@@ -172,7 +176,7 @@ fn caption_pos(t: Transform, c: &Component, delta: Point) -> Pos2 {
 }
 
 fn caption_font(component: &Component) -> FontId {
-    if component.kind.unit().is_some() {
+    if component.kind().unit().is_some() {
         FontId::monospace(12.0)
     } else {
         FontId::proportional(12.0)
@@ -189,7 +193,7 @@ fn displayed_component<'a>(
     index: usize,
     design: &'a Component,
 ) -> &'a Component {
-    if crate::simulation::is_live_source(design.kind) {
+    if crate::simulation::is_live_source(design.kind()) {
         editor
             .latest_sample()
             .map_or(design, |sample| &sample.circuit.components[index])
@@ -574,7 +578,7 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
                     }
                     if let Some(Item::Component(index)) = item {
                         let component = &editor.circuit.components[index];
-                        if component.kind.unit().is_some()
+                        if component.kind().unit().is_some()
                             && caption_bounds(&painter, t, component).contains(pos)
                         {
                             let now = ui.input(|input| input.time);
@@ -809,7 +813,7 @@ fn draw(
         );
         if let Some(solution) = editor.solution() {
             let reading = solution.readings[i];
-            let result = match c.kind {
+            let result = match c.kind() {
                 Kind::Voltmeter => Some(format!("{} V", display_metric(reading.voltage))),
                 Kind::Ammeter => reading
                     .current
@@ -973,12 +977,13 @@ fn draw_component(
     let line = |a, b| {
         painter.line_segment([a, b], stroke);
     };
-    if c.kind == Kind::Ground {
+    let kind = c.kind();
+    if kind == Kind::Ground {
         line(local(-2.0, 0.0), local(-0.25, 0.0));
         for (x, width) in [(-0.25, 0.5), (0.02, 0.34), (0.27, 0.16)] {
             line(local(x, -width), local(x, width));
         }
-    } else if c.kind == Kind::Capacitor {
+    } else if kind == Kind::Capacitor {
         for side in [-1.0, 1.0] {
             let plate = side * 0.2;
             line(local(side * 2.0, 0.0), local(plate, 0.0));
@@ -987,7 +992,7 @@ fn draw_component(
     } else {
         line(local(-2.0, 0.0), local(-0.65, 0.0));
         line(local(0.65, 0.0), local(2.0, 0.0));
-        if c.kind == Kind::Resistor {
+        if kind == Kind::Resistor {
             let mut points = vec![local(-0.65, 0.0)];
             for i in 0..6 {
                 points.push(local(
@@ -999,7 +1004,7 @@ fn draw_component(
             painter.add(egui::Shape::line(points, stroke));
         } else {
             painter.circle(center, 0.65 * t.grid, t.palette.background, stroke);
-            match c.kind {
+            match kind {
                 Kind::Current => {
                     line(local(-0.38, 0.0), local(0.38, 0.0));
                     line(local(0.38, 0.0), local(0.14, -0.19));
@@ -1016,7 +1021,7 @@ fn draw_component(
                     line(local(-0.12, 0.16), local(0.45, 0.16));
                 }
                 Kind::Voltmeter | Kind::Ammeter => {
-                    let symbol = if c.kind == Kind::Voltmeter { "V" } else { "A" };
+                    let symbol = if kind == Kind::Voltmeter { "V" } else { "A" };
                     painter.text(
                         center,
                         Align2::CENTER_CENTER,
@@ -1032,7 +1037,7 @@ fn draw_component(
     for (i, point) in c.terminals().enumerate() {
         let pos = t.screen(point.offset(delta));
         painter.circle(pos, 3.2, t.palette.background, Stroke::new(1.8_f32, color));
-        if c.kind != Kind::Ground {
+        if kind != Kind::Ground {
             // Keep upright numbers on the same screen side when the pins swap ends.
             let (offset, align) = if axis.y == 0.0 {
                 (vec2(0.0, 6.0), Align2::CENTER_TOP)

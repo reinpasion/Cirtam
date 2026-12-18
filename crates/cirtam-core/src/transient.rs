@@ -3,7 +3,7 @@
 //! The model stores physical quantities only. A step implementation chooses
 //! its integration method without changing the saved circuit or this state.
 
-use crate::circuit::{Circuit, Kind};
+use crate::circuit::{Circuit, ComponentParams, Kind};
 use crate::diagnostics::{Diagnostic, Location};
 use crate::solver::{self, Solution};
 
@@ -47,7 +47,7 @@ impl TransientState {
             capacitor_voltages: circuit
                 .components
                 .iter()
-                .map(|component| (component.kind == Kind::Capacitor).then_some(0.0))
+                .map(|component| (component.kind() == Kind::Capacitor).then_some(0.0))
                 .collect(),
         }
     }
@@ -135,7 +135,7 @@ impl TransientState {
             .zip(&solution.readings)
             .enumerate()
         {
-            if component.kind == Kind::Capacitor {
+            if component.kind() == Kind::Capacitor {
                 next_state
                     .commit_capacitor_voltage(index, reading.voltage)
                     .map_err(|error| vec![error])?;
@@ -160,16 +160,18 @@ impl TransientState {
         let invalid_index =
             || Diagnostic::serious(location, "No transient capacitor at this component index.");
         let previous_voltage = self.capacitor_voltage(index).ok_or_else(invalid_index)?;
-        let capacitor = circuit
+        let farads = circuit
             .components
             .get(index)
-            .filter(|component| component.kind == Kind::Capacitor)
+            .and_then(|component| match component.params {
+                ComponentParams::Capacitor { farads } => Some(farads),
+                _ => None,
+            })
             .ok_or_else(invalid_index)?;
-        capacitor
-            .kind
-            .check_value(capacitor.value)
+        Kind::Capacitor
+            .check_value(farads)
             .map_err(|error| Diagnostic::serious(location, error))?;
-        let conductance_siemens = capacitor.value / config.timestep_seconds;
+        let conductance_siemens = farads / config.timestep_seconds;
         let history_current_amps = -conductance_siemens * previous_voltage;
         if conductance_siemens == 0.0
             || !conductance_siemens.is_finite()

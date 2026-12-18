@@ -212,7 +212,7 @@ impl TraceSelection {
             .components
             .iter()
             .enumerate()
-            .min_by_key(|(_, part)| default_priority(part.kind, analysis))
+            .min_by_key(|(_, part)| default_priority(part.kind(), analysis))
             .map_or(0, |(index, _)| index);
         Self {
             component,
@@ -231,14 +231,14 @@ impl TraceSelection {
             return;
         }
         self.component = self.component.min(circuit.components.len() - 1);
-        let has_current = component_has_current(circuit.components[self.component].kind);
+        let has_current = component_has_current(circuit.components[self.component].kind());
         if !has_current {
             self.current = false;
         }
         let name = |index: usize| {
             let component = &circuit.components[index];
             if component.label.is_empty() {
-                format!("{} #{}", component.kind.name(), index + 1)
+                format!("{} #{}", component.kind().name(), index + 1)
             } else {
                 component.label.clone()
             }

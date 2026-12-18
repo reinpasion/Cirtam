@@ -1,4 +1,4 @@
-use crate::circuit::{Circuit, Kind, StepSettings};
+use crate::circuit::{Circuit, ComponentParams, Kind};
 use crate::diagnostics::{Diagnostic, Location, Severity};
 use crate::transient::{TransientConfig, TransientState};
 use std::collections::{BTreeMap, HashMap};
@@ -71,7 +71,8 @@ pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
         .iter()
         .enumerate()
         .find_map(|(index, part)| {
-            matches!(part.kind, Kind::Capacitor | Kind::StepVoltage).then_some((index, part.kind))
+            let kind = part.kind();
+            matches!(kind, Kind::Capacitor | Kind::StepVoltage).then_some((index, kind))
         })?;
     let message = match kind {
         Kind::Capacitor => {
@@ -199,7 +200,8 @@ pub(crate) fn solve_linear(
     let mut branch_count = 0;
     for (index, (c, &[a, b])) in circuit.components.iter().zip(&terminals).enumerate() {
         let location = Location::Component(index);
-        match c.kind {
+        let kind = c.kind();
+        match kind {
             Kind::Resistor if a == b => diagnostics.push(Diagnostic::warning(
                 location,
                 "Both resistor terminals are on the same net. The resistor is bypassed.",
@@ -212,7 +214,7 @@ pub(crate) fn solve_linear(
                         Some(location),
                         format!(
                             "{} is shorted. Both terminals are on the same net.",
-                            c.kind.name()
+                            kind.name()
                         ),
                     ));
                     continue;
@@ -277,70 +279,67 @@ pub(crate) fn solve_linear(
     for (index, (c, &[a, b])) in circuit.components.iter().zip(&terminals).enumerate() {
         let a = a.checked_sub(1);
         let b = b.checked_sub(1);
-        match c.kind {
-            Kind::Resistor | Kind::Capacitor => {
-                let (conductance, history_current) = if c.kind == Kind::Capacitor {
-                    let step = transient.expect("capacitors require transient analysis");
-                    let terms =
-                        match step
-                            .state
-                            .backward_euler_capacitor(circuit, step.config, index)
-                        {
-                            Ok(terms) => terms,
-                            Err(error) => {
-                                diagnostics.push(error);
-                                return Err(diagnostics);
-                            }
-                        };
-                    capacitor_terms.push(terms);
-                    (terms.conductance_siemens, terms.history_current_amps)
-                } else {
-                    (1.0 / c.effective_resistance(), 0.0)
-                };
-                if a == b {
-                    continue;
-                }
-                for (i, sign_i) in [(a, 1.0), (b, -1.0)] {
-                    if let Some(i) = i {
-                        if history_current != 0.0 {
-                            matrix[i][size] -= sign_i * history_current;
-                        }
-                        for (j, sign_j) in [(a, 1.0), (b, -1.0)] {
-                            if let Some(j) = j {
-                                matrix[i][j] += sign_i * sign_j * conductance;
-                            }
-                        }
-                    }
-                }
+        match c.params {
+            ComponentParams::Resistor {
+                ohms, actual_ohms, ..
+            } => {
+                let resistance = actual_ohms.unwrap_or(ohms);
+                stamp_conductance(&mut matrix, size, a, b, 1.0 / resistance, 0.0);
             }
-            Kind::Current => {
+            ComponentParams::Capacitor { .. } => {
+                let step = transient.expect("capacitors require transient analysis");
+                let terms = match step
+                    .state
+                    .backward_euler_capacitor(circuit, step.config, index)
+                {
+                    Ok(terms) => terms,
+                    Err(error) => {
+                        diagnostics.push(error);
+                        return Err(diagnostics);
+                    }
+                };
+                capacitor_terms.push(terms);
+                stamp_conductance(
+                    &mut matrix,
+                    size,
+                    a,
+                    b,
+                    terms.conductance_siemens,
+                    terms.history_current_amps,
+                );
+            }
+            ComponentParams::Current { amperes } => {
                 for (node, sign) in [(a, -1.0), (b, 1.0)] {
                     if let Some(i) = node {
-                        matrix[i][size] += sign * c.value;
+                        matrix[i][size] += sign * amperes;
                     }
                 }
             }
-            Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
-                for (node, sign) in [(a, 1.0), (b, -1.0)] {
-                    if let Some(i) = node {
-                        matrix[i][branch] += sign;
-                        matrix[branch][i] += sign;
-                    }
-                }
-                matrix[branch][size] = match c.kind {
-                    Kind::StepVoltage => step_voltage_at(
-                        c.value,
-                        c.step.expect("step settings were validated"),
-                        transient
-                            .expect("step sources require transient analysis")
-                            .evaluation_time,
-                    ),
-                    Kind::Voltage => c.value,
-                    _ => 0.0,
-                };
+            ComponentParams::Voltage { volts } => {
+                stamp_branch(&mut matrix, size, branch, a, b, volts);
                 branch += 1;
             }
-            _ => {}
+            ComponentParams::StepVoltage {
+                initial_volts,
+                final_volts,
+                transition_seconds,
+            } => {
+                let value = step_voltage_at(
+                    initial_volts,
+                    final_volts,
+                    transition_seconds,
+                    transient
+                        .expect("step sources require transient analysis")
+                        .evaluation_time,
+                );
+                stamp_branch(&mut matrix, size, branch, a, b, value);
+                branch += 1;
+            }
+            ComponentParams::Ammeter {} => {
+                stamp_branch(&mut matrix, size, branch, a, b, 0.0);
+                branch += 1;
+            }
+            ComponentParams::Ground {} | ComponentParams::Voltmeter {} => {}
         }
     }
 
@@ -357,22 +356,34 @@ pub(crate) fn solve_linear(
     let mut readings = Vec::with_capacity(terminals.len());
     for (index, (c, [a, b])) in circuit.components.iter().zip(terminals).enumerate() {
         let voltage = voltage_at(a) - voltage_at(b);
-        let current = match c.kind {
-            Kind::Resistor => Some(voltage / c.effective_resistance()),
-            Kind::Current => Some(c.value),
-            Kind::Voltmeter => Some(0.0),
-            Kind::Ground => None,
-            Kind::Capacitor => {
-                let terms = capacitor_terms.next().expect("one companion per capacitor");
-                Some(terms.conductance_siemens * voltage + terms.history_current_amps)
+        let (current, resistor_power, power_rating) = match c.params {
+            ComponentParams::Resistor {
+                ohms,
+                actual_ohms,
+                power_watts,
+                ..
+            } => {
+                let current = voltage / actual_ohms.unwrap_or(ohms);
+                (Some(current), Some(voltage * current), power_watts)
             }
-            Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
+            ComponentParams::Current { amperes } => (Some(amperes), None, None),
+            ComponentParams::Voltmeter {} => (Some(0.0), None, None),
+            ComponentParams::Ground {} => (None, None, None),
+            ComponentParams::Capacitor { .. } => {
+                let terms = capacitor_terms.next().expect("one companion per capacitor");
+                (
+                    Some(terms.conductance_siemens * voltage + terms.history_current_amps),
+                    None,
+                    None,
+                )
+            }
+            ComponentParams::Voltage { .. }
+            | ComponentParams::Ammeter {}
+            | ComponentParams::StepVoltage { .. } => {
                 branch += 1;
-                Some(solved[branch - 1])
+                (Some(solved[branch - 1]), None, None)
             }
         };
-        let resistor_power =
-            (c.kind == Kind::Resistor).then(|| voltage * (voltage / c.effective_resistance()));
         if !voltage.is_finite()
             || current.is_some_and(|i| !i.is_finite())
             || resistor_power.is_some_and(|power| !power.is_finite())
@@ -383,7 +394,7 @@ pub(crate) fn solve_linear(
             ));
             return Err(diagnostics);
         }
-        if let (Some(power), Some(rating)) = (resistor_power, c.ratings.power_watts) {
+        if let (Some(power), Some(rating)) = (resistor_power, power_rating) {
             if power > rating {
                 let analysis = if transient.is_some() {
                     "Transient"
@@ -408,14 +419,52 @@ pub(crate) fn solve_linear(
     })
 }
 
-fn step_voltage_at(initial: f64, settings: StepSettings, time: f64) -> f64 {
+fn stamp_conductance(
+    matrix: &mut [Vec<f64>],
+    size: usize,
+    a: Option<usize>,
+    b: Option<usize>,
+    conductance: f64,
+    history_current: f64,
+) {
+    if a == b {
+        return;
+    }
+    for (i, sign_i) in [(a, 1.0), (b, -1.0)] {
+        if let Some(i) = i {
+            if history_current != 0.0 {
+                matrix[i][size] -= sign_i * history_current;
+            }
+            for (j, sign_j) in [(a, 1.0), (b, -1.0)] {
+                if let Some(j) = j {
+                    matrix[i][j] += sign_i * sign_j * conductance;
+                }
+            }
+        }
+    }
+}
+
+fn stamp_branch(
+    matrix: &mut [Vec<f64>],
+    size: usize,
+    branch: usize,
+    a: Option<usize>,
+    b: Option<usize>,
+    rhs: f64,
+) {
+    for (node, sign) in [(a, 1.0), (b, -1.0)] {
+        if let Some(i) = node {
+            matrix[i][branch] += sign;
+            matrix[branch][i] += sign;
+        }
+    }
+    matrix[branch][size] = rhs;
+}
+
+fn step_voltage_at(initial: f64, final_volts: f64, transition_seconds: f64, time: f64) -> f64 {
     if time < 0.0 {
         return initial;
     }
-    let StepSettings {
-        final_volts,
-        transition_seconds,
-    } = settings;
     if time >= transition_seconds {
         return final_volts;
     }
@@ -484,7 +533,7 @@ fn join_ground(
 ) -> bool {
     let mut has_ground = false;
     for (component, ids) in circuit.components.iter().zip(terminals) {
-        if component.kind == Kind::Ground {
+        if component.kind() == Kind::Ground {
             has_ground = true;
             nets.join(reference, ids[0]);
         }

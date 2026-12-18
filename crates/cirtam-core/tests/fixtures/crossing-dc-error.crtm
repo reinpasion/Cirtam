@@ -1,10 +1,10 @@
 {
   "format": "cirtam",
-  "version": 2,
+  "version": 3,
   "circuit": {
     "components": [
-      {"kind": "Resistor", "at": [-4, 0], "rotation": 0, "label": "R1", "value": 1000},
-      {"kind": "Capacitor", "at": [0, -4], "rotation": 1, "label": "C1", "value": 0.00001}
+      {"at": [-4, 0], "rotation": 0, "label": "R1", "params": {"kind": "Resistor", "ohms": 1000}},
+      {"at": [0, -4], "rotation": 1, "label": "C1", "params": {"kind": "Capacitor", "farads": 0.00001}}
     ],
     "wires": [
       [[-2, 0], [0, 0]],

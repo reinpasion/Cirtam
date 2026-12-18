@@ -1,4 +1,4 @@
-use cirtam_core::circuit::{Circuit, Component, Kind, Point, StepSettings, Wire};
+use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
 use cirtam_core::diagnostics::{Location, Severity};
 use cirtam_core::transient::{TransientConfig, TransientState};
 
@@ -67,7 +67,7 @@ fn backward_euler_reports_out_of_range_companion_terms() {
         ..Circuit::default()
     };
     circuit.connections.terminals = vec![vec![0, 1]];
-    circuit.components[0].value = f64::MAX;
+    circuit.components[0].params = ComponentParams::Capacitor { farads: f64::MAX };
     let mut state = TransientState::initial(&circuit);
     state.commit_capacitor_voltage(0, 2.0).unwrap();
 
@@ -82,7 +82,9 @@ fn backward_euler_reports_out_of_range_companion_terms() {
         assert!(error.message.contains("numeric range"));
         assert_eq!(state.capacitor_voltage(0), Some(2.0));
     }
-    circuit.components[0].value = f64::MIN_POSITIVE;
+    circuit.components[0].params = ComponentParams::Capacitor {
+        farads: f64::MIN_POSITIVE,
+    };
     let config = TransientConfig::new(f64::MAX).unwrap();
     let error = state
         .backward_euler_capacitor(&circuit, config, 0)
@@ -96,7 +98,7 @@ fn backward_euler_reports_out_of_range_companion_terms() {
 fn full_step_rejects_out_of_range_capacitor_terms_without_advancing() {
     for timestep in [0.5, 1.0] {
         let mut circuit = series_rc(0.0);
-        circuit.components[1].value = f64::MAX;
+        circuit.components[1].params = ComponentParams::Capacitor { farads: f64::MAX };
         let mut state = TransientState::initial(&circuit);
         state.time_seconds = 3e-3;
         state.commit_capacitor_voltage(1, 2.0).unwrap();
@@ -124,16 +126,21 @@ fn full_step_rejects_out_of_range_capacitor_terms_without_advancing() {
 
 fn series_rc(transition_seconds: f64) -> Circuit {
     let mut source = Component::new(Kind::StepVoltage, Point(0, 0));
-    source.value = 0.0;
-    source.step = Some(StepSettings {
+    source.params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
         final_volts: 10.0,
         transition_seconds,
-    });
+    };
     let mut capacitor = Component::new(Kind::Capacitor, Point(-8, 0));
-    capacitor.value = 10e-6;
+    capacitor.params = ComponentParams::Capacitor { farads: 10e-6 };
     let mut resistor = Component::new(Kind::Resistor, Point(-8, 4));
     resistor.rotation = 3;
-    resistor.value = 1000.0;
+    resistor.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
     let ground = Component::new(Kind::Ground, Point(-2, -2));
     let mut circuit = Circuit {
         components: vec![source, capacitor, resistor, ground],
@@ -293,7 +300,12 @@ fn exact_target_step_failures_preserve_the_entire_state() {
         assert_eq!(state, before);
     }
 
-    circuit.components[2].value = f64::MIN_POSITIVE;
+    circuit.components[2].params = ComponentParams::Resistor {
+        ohms: f64::MIN_POSITIVE,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
     let diagnostics = state.step_backward_euler_to(&circuit, 1.0).unwrap_err();
     assert_eq!(diagnostics[0].severity, Severity::Serious);
     assert!(diagnostics[0].message.contains("singular"));
@@ -322,8 +334,11 @@ fn exact_target_step_failures_preserve_the_entire_state() {
 fn first_step_samples_the_ramp_at_the_end_of_the_timestep() {
     for (initial, final_volts, expected) in [(0.0, 10.0, 5.0), (-f64::MAX, f64::MAX, 0.0)] {
         let mut circuit = series_rc(2e-3);
-        circuit.components[0].value = initial;
-        circuit.components[0].step.as_mut().unwrap().final_volts = final_volts;
+        circuit.components[0].params = ComponentParams::StepVoltage {
+            initial_volts: initial,
+            final_volts,
+            transition_seconds: 2e-3,
+        };
         let mut state = TransientState::initial(&circuit);
         let solution = state
             .step_backward_euler(&circuit, TransientConfig::new(1e-3).unwrap())
@@ -352,7 +367,11 @@ fn one_step_uses_the_current_time_and_saved_capacitor_voltage() {
 #[test]
 fn nonfinite_resistor_power_rolls_back_the_entire_step() {
     let mut circuit = series_rc(0.0);
-    circuit.components[0].step.as_mut().unwrap().final_volts = 1e160;
+    circuit.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
+        final_volts: 1e160,
+        transition_seconds: 0.0,
+    };
     let mut state = TransientState::initial(&circuit);
     state.time_seconds = 3e-3;
     state.commit_capacitor_voltage(1, 2.0).unwrap();
@@ -372,7 +391,12 @@ fn nonfinite_resistor_power_rolls_back_the_entire_step() {
 #[test]
 fn resistor_overload_returns_readings_commits_state_and_clears_on_next_step() {
     let mut circuit = series_rc(0.0);
-    circuit.components[2].ratings.power_watts = Some(0.075);
+    circuit.components[2].params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: Some(0.075),
+        actual_ohms: None,
+    };
     let dt = TransientConfig::new(1e-3).unwrap();
     let mut state = TransientState::initial(&circuit);
 
@@ -425,7 +449,12 @@ fn resistor_overload_returns_readings_commits_state_and_clears_on_next_step() {
 #[test]
 fn equation_failure_reports_out_of_range_equations_without_readings_or_state_change() {
     let mut circuit = series_rc(0.0);
-    circuit.components[2].value = f64::MIN_POSITIVE;
+    circuit.components[2].params = ComponentParams::Resistor {
+        ohms: f64::MIN_POSITIVE,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
     let dt = TransientConfig::new(1e-3).unwrap();
     let mut state = TransientState::initial(&circuit);
     state.time_seconds = 3e-3;
@@ -518,7 +547,11 @@ fn repeated_charging_steps_follow_the_backward_euler_recurrence() {
 #[test]
 fn repeated_discharging_steps_follow_the_backward_euler_recurrence() {
     let mut circuit = series_rc(0.0);
-    circuit.components[0].step.as_mut().unwrap().final_volts = 0.0;
+    circuit.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
     let dt = TransientConfig::new(1e-3).unwrap();
     let rc = 1e3 * 10e-6;
     let q = 1.0 / (1.0 + dt.timestep_seconds() / rc);
@@ -563,7 +596,11 @@ fn repeated_discharging_steps_follow_the_backward_euler_recurrence() {
 fn finer_steps_move_closer_to_the_continuous_rc_response() {
     let charging = series_rc(0.0);
     let mut discharging = series_rc(0.0);
-    discharging.components[0].step.as_mut().unwrap().final_volts = 0.0;
+    discharging.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 0.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
     let rc = 1e3 * 10e-6;
     let continuous_charge = 10.0 * (1.0 - (-1.0_f64).exp());
     let continuous_discharge = 10.0 * (-1.0_f64).exp();
@@ -671,13 +708,13 @@ fn finer_steps_move_closer_to_the_continuous_rc_response() {
 fn saved_rc_example_round_trips_and_matches_first_millisecond_reference() {
     let raw = include_str!("../../../examples/rc-charge.crtm");
     let (version, circuit) = cirtam_core::persistence::decode_with_version(raw).unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     circuit.validate().unwrap();
 
     let encoded = cirtam_core::persistence::encode(&circuit).unwrap();
     let (reopened_version, reopened) =
         cirtam_core::persistence::decode_with_version(&encoded).unwrap();
-    assert_eq!(reopened_version, 2);
+    assert_eq!(reopened_version, 3);
     assert_eq!(reopened, circuit);
 
     let mut state = TransientState::initial(&circuit);
