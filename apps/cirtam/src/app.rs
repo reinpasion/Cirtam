@@ -3991,4 +3991,105 @@ mod interaction_tests {
         ));
         assert!(shows_text(&ground_hover, "At 1 ms: 0 V"));
     }
+
+    #[test]
+    fn failed_open_preserves_current_document_history_and_unsaved_state() {
+        let divider_raw = include_str!("../../../examples/divider.crtm");
+        let original = persistence::decode(divider_raw).unwrap();
+        let current_path = temp_crtm_path("open-current");
+        let mut editor = Editor {
+            saved: original.clone(),
+            circuit: original.clone(),
+            path: Some(current_path.clone()),
+            ..Editor::default()
+        };
+        editor.change(|circuit| {
+            circuit.components[0].params = ComponentParams::Voltage { volts: 12.0 };
+        });
+        let edited = editor.circuit.clone();
+        let undo_before = editor.undo.clone();
+        let redo_before = editor.redo.clone();
+        assert_ne!(editor.saved, edited);
+
+        for (tag, contents, expected) in [
+            (
+                "v2",
+                divider_raw.replacen("\"version\": 3", "\"version\": 2", 1),
+                "version 2",
+            ),
+            (
+                "cirmat",
+                divider_raw.replacen("\"format\": \"cirtam\"", "\"format\": \"cirmat\"", 1),
+                "cirmat",
+            ),
+            (
+                "extra-field",
+                divider_raw.replacen(
+                    "\"kind\": \"Ground\"",
+                    "\"kind\": \"Ground\", \"extra\": 1",
+                    1,
+                ),
+                "unknown field",
+            ),
+            (
+                "duplicate-key",
+                divider_raw.replacen("\"ohms\": 1000", "\"ohms\": 1000, \"ohms\": 2000", 1),
+                "duplicate field",
+            ),
+        ] {
+            let bad_path = temp_crtm_path(tag);
+            std::fs::write(&bad_path, &contents).unwrap();
+            editor.load_document(Some(bad_path.clone()));
+            std::fs::remove_file(&bad_path).unwrap();
+
+            assert!(
+                editor.notice.starts_with("Open failed.") && editor.notice.contains(expected),
+                "{tag}: {}",
+                editor.notice
+            );
+            assert_eq!(editor.circuit, edited, "{tag}");
+            assert_eq!(editor.saved, original, "{tag}");
+            assert_eq!(editor.path, Some(current_path.clone()), "{tag}");
+            assert_eq!(editor.undo, undo_before, "{tag}");
+            assert_eq!(editor.redo, redo_before, "{tag}");
+            assert_ne!(editor.saved, editor.circuit, "{tag}");
+        }
+    }
+
+    #[test]
+    fn pasting_a_malformed_resistor_fails_without_modifying_circuit_or_history() {
+        for (malformed_params, expected) in [
+            (
+                ComponentParams::Resistor {
+                    ohms: 1.5e308,
+                    tolerance_percent: Some(50.0),
+                    power_watts: None,
+                    actual_ohms: None,
+                },
+                "exceeds the numeric range",
+            ),
+            (
+                ComponentParams::Resistor {
+                    ohms: -10.0,
+                    tolerance_percent: Some(5.0),
+                    power_watts: None,
+                    actual_ohms: None,
+                },
+                "greater than zero",
+            ),
+        ] {
+            let mut editor = Editor::default();
+            let mut resistor = Component::new(Kind::Resistor, Point(0, 0));
+            resistor.params = malformed_params;
+            wiring::add_component(&mut editor.circuit, resistor).unwrap();
+            editor.selection.insert(Item::Component(0));
+            editor.copy_selection(&egui::Context::default(), ClipboardAction::Copy);
+            let before = editor.circuit.clone();
+
+            editor.paste();
+            assert!(editor.notice.contains(expected), "{}", editor.notice);
+            assert_eq!(editor.circuit, before);
+            assert!(editor.undo.is_empty());
+        }
+    }
 }

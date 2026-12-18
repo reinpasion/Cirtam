@@ -89,6 +89,56 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
     assert_eq!(version, persistence::FORMAT_VERSION);
     assert_eq!(reopened, circuit);
     assert_eq!(reopened.components[5].label, "");
+
+    // Unordered keys inside ComponentParams decode identically.
+    let unordered = r#"{
+        "format": "cirtam",
+        "version": 3,
+        "circuit": {
+            "connections": { "terminals": [[0, 1]], "wires": [] },
+            "components": [{
+                "params": { "ohms": 1000, "kind": "Resistor" },
+                "label": "R1",
+                "rotation": 0,
+                "at": [0, 0]
+            }],
+            "wires": []
+        }
+    }"#;
+    let decoded_unordered = persistence::decode(unordered).unwrap();
+    let mut expected_resistor = Component::new(Kind::Resistor, Point(0, 0));
+    expected_resistor.label = "R1".into();
+    assert_eq!(decoded_unordered.components, vec![expected_resistor]);
+
+    // Preserve signed -0.0 and f64::MAX bit patterns across JSON round-trip.
+    let mut boundary_bits = Circuit::default();
+    boundary_bits.components.push(Component {
+        at: Point(0, 0),
+        rotation: 0,
+        label: String::new(),
+        params: ComponentParams::StepVoltage {
+            initial_volts: -0.0_f64,
+            final_volts: f64::MAX,
+            transition_seconds: 0.0_f64,
+        },
+    });
+    boundary_bits.connections.terminals.push(vec![0, 1]);
+    let reopened_bits = persistence::decode(&persistence::encode(&boundary_bits).unwrap()).unwrap();
+    assert_eq!(
+        match reopened_bits.components[0].params {
+            ComponentParams::StepVoltage {
+                initial_volts,
+                final_volts,
+                transition_seconds,
+            } => (
+                initial_volts.to_bits(),
+                final_volts.to_bits(),
+                transition_seconds.to_bits(),
+            ),
+            _ => panic!("expected step voltage"),
+        },
+        ((-0.0_f64).to_bits(), f64::MAX.to_bits(), 0.0_f64.to_bits(),)
+    );
     for (before, after) in circuit.components.iter().zip(&reopened.components) {
         match (before.params, after.params) {
             (
@@ -218,6 +268,8 @@ fn v3_rejects_duplicate_json_keys_and_missing_required_parameters() {
         // Duplicate payload key and duplicate tag key in ComponentParams
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor","ohms":100,"ohms":200}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor","kind":"Resistor","ohms":100}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor","kind":"Capacitor","ohms":100}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Ground","kind":"Ground"}}],"wires":[]}}"#,
         // Missing required parameters on each parameterized variant
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor"}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Capacitor"}}],"wires":[]}}"#,
