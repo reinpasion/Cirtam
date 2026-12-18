@@ -2,7 +2,7 @@
 
 The desktop editor places non-polarized capacitors with two terminals. New
 capacitors default to 10 µF. Cirtam 0.0.5 saves and reopens capacitors with
-their capacitance, position, rotation, terminals, and wiring; the
+their capacitance, position, rotation, terminals, and wiring. Current files use v3; the
 [save format](save-formats.md) documents the representation. Cirtam 0.0.13
 uses repeated fixed Backward Euler steps for desktop Timed runs that contain a
 capacitor. Cirtam 0.0.15 plots retained Timed transient samples, and Cirtam 0.0.16
@@ -32,7 +32,7 @@ terminal voltages are known, report their difference using the convention above.
 If opening the capacitor branch leaves a node voltage undetermined,
 report a floating-node diagnostic for the affected node.
 
-> **Implementation status (0.0.18).** DC-only solves through `solver::solve`
+> **Implementation status (0.0.19).** DC-only solves through `solver::solve`
 > and `cirtam-inspect` still reject circuits containing capacitors. Desktop
 > Timed and Live runs select transient analysis for these circuits. Capacitor
 > DC operating-point solving is planned alongside explicit mode selection.

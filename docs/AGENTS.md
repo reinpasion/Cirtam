@@ -23,7 +23,7 @@ The initial foundation is a graphical editor, linear DC operating-point analysis
 ## Persistence and compatibility
 
 - Validate file structure and geometry on open. Allow repairable electrical errors to load and require valid electrical values before solving or saving.
-- Preserve compatibility with supported older `.crtm` files. Add deliberate migrations that preserve connectivity and component values. Update the [save format specification](../spec/save-formats.md) when fields, defaults, connection rules, or migrations change.
+- Support the current `.crtm` version. During 0.0.x, document breaking file changes in the release history. From 0.1.0, plan migrations between public releases that preserve connectivity and component values. Update the [save format specification](../spec/save-formats.md) when fields, defaults, connection rules, or migrations change.
 - Persist data needed to reproduce a circuit, including explicit topology and resistor samples. Keep transient UI state out of circuit files unless required by the feature. A failed save must preserve the prior file and leave unsaved edits marked as such.
 
 ## Verification and reporting

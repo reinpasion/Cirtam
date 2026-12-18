@@ -2,6 +2,18 @@
 
 Completed updates are listed newest first.
 
+## 0.0.19 — Typed components and v3 circuit files
+
+- Replaced flat component values with typed parameters and made explicit
+  connections mandatory. Removed coordinate-based legacy inference.
+- Adopted strict, direct `.crtm` v3 serialization. Older formats are rejected.
+  Converted bundled examples and fixtures while preserving electrical behavior.
+- Improved terminal bounds, validation order, resistor tolerance overflow
+  checks and UTF-8 BOM handling.
+- Verified reference DC and transient results, editor data protection and
+  CLI/MCP behavior with workspace regression tests.
+
+
 ## 0.0.18 — Public Live transient runs
 
 - Desktop Live runs now use Backward Euler for circuits containing capacitors or step voltage sources. They support paced and unpaced operation, pause and resume, and a rolling 1,024-sample transient trace. Run-local source edits remain available only in Live DC runs.

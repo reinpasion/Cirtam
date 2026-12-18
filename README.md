@@ -2,6 +2,8 @@
 
 Cirtam is a circuit simulator built to expand gradually from fundamental circuits toward topics in electrical, electronics, and computer engineering. It provides a graphical editor, a linear DC operating-point solver, and fixed-step Backward Euler transient analysis in desktop Timed and Live runs. Cirtam aims to run well on modest hardware, with broader professional use cases as a long-term goal.
 
+Circuit files use the explicit topology and typed component parameters of [`.crtm` v3](spec/save-formats.md). Versions 1 and 2 are no longer supported.
+
 ## Limitations
 
 - Timed and Live runs select transient analysis when the circuit contains a capacitor or step voltage source. DC-only requests, including `cirtam-inspect`, direct users with those circuits to the desktop app.
@@ -49,6 +51,6 @@ cargo run --locked -p cirtam-core --bin cirtam-inspect -- examples/divider.crtm
 
 ## Version
 
-**0.0.18**
+**0.0.19**
 
 See the [version history](docs/version.md) for previous updates.

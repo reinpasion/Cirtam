@@ -19,7 +19,7 @@ flowchart LR
 
 - `apps/cirtam` is the native editor, interaction layer, rendering, file dialogs, simulation controls, and results presentation.
 - `crates/cirtam-core` owns circuit data, topology, validation, electrical calculations, diagnostics, and circuit-file persistence.
-- The `cirtam-inspect` binary exposes the same saved-circuit report through its CLI and a local MCP stdio server. It loads, converts, and solves with the core APIs.
+- The `cirtam-inspect` binary exposes the same saved-circuit report through its CLI and a local MCP stdio server. It loads and solves with the core APIs.
 - `apps/cirtam-i` is a placeholder for a possible web edition.
 
 ## Current run flow
@@ -66,7 +66,7 @@ Current implementation limits relevant to upcoming milestones:
 - Accumulate transient measurements (peaks, overshoot, rise time, settling time) online across every solved step in the runner or core—never from thinned `Snapshot::history`.
 - Separate validation, topology, and symbolic matrix structure from numeric stamping before adding multi-point AC sweeps or nonlinear Newton-Raphson iterations.
 - Generalize component terminal geometry (`circuit.rs`, `canvas.rs`), solver terminal indexing, and `Reading` from 1–2 terminals to N-terminal components before adding 3+ pin devices (op-amps, BJTs, MOSFETs, logic gates, or transformers).
-- Add persistent component fields through a versioned `.crtm` format. Do not accumulate unbounded mutually-exclusive optional fields on a flat `Component` under `.crtm` v2; introduce an extensible parameter schema and clear unsupported-feature errors before adding new device families. Update `spec/save-formats.md`, defaults, migrations, and compatibility checks with the implementation.
+- Components store shared geometry and a tagged `ComponentParams` enum. Derive `Kind` from the parameters. Direct Serde serialization writes v3 documents with mandatory connections and strict field validation. Update the format specification and version policy when changing the schema.
 - Preserve geometry and electrical connectivity as distinct concepts. Crossings connect only when represented by topology. Wiring edits must preserve core identity and geometry invariants. Expand topology diagnostics alongside new device physics, including current-source/inductor cutsets and isolated transformer secondaries.
 - Keep AC and discrete-event behavior as separate analysis concerns with explicitly defined interfaces. Do not imply either is supported until implemented and checked. When discrete-event digital logic arrives, require explicit bridges on mixed analog/digital nets and detect combinational feedback cycles.
 - Keep `cirtam-inspect` (CLI and MCP) documented against the analyses it supports. If `apps/cirtam-i` is built later, prefer sharing `.crtm` rather than splitting into a separate `.crtmi` format unless web-only requirements justify it.

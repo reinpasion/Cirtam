@@ -6,22 +6,20 @@ This roadmap is a direction for incremental work, not a promise that every item 
 
 ## Versioning
 
-- **Shipped sequence (`0.0.1`–`0.0.18`):** Small incremental releases incrementing the patch number by one.
+- **Shipped sequence (`0.0.1`–`0.0.19`):** Small incremental releases incrementing the patch number by one.
 - **Candidate `0.1.0` (Linear Circuits Desktop):** Complete introductory linear DC, transient, and AC desktop simulator.
 - **Post-`0.1.0` tracks (`0.2.0`+ toward `1.0.0`):** Independent capability tracks (Nonlinear Electronics, Digital Logic, Power & Magnetics), keeping small `0.x.y` incremental releases along each track.
 - **Future version numbers live here only:** Outside this file, reference upcoming milestones by name rather than by speculative version numbers. Assign the next `0.x.y` number only when a milestone becomes the **Next release**.
 - **File formats vs. app versions:** Keep `.crtm` format versions (`v1`, `v2`, `v3`) decoupled from app version numbers (`0.0.x`, `0.1.0`, `1.0.0`).
 - **Release readiness:** Keep Cargo package versions, the user-facing version, and [version history](version.md) aligned. Keep unfinished features out of releases until behavior is defined, reviewed, checked, and saved-file compatibility is verified.
 
-## Shipped (`0.0.1`–`0.0.18`)
+## Shipped (`0.0.1`–`0.0.19`)
 
-Cirtam currently provides a native desktop editor, `.crtm` v1/v2 persistence, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
+Cirtam currently provides a native desktop editor, `.crtm` v3 persistence with mandatory explicit connections and typed component parameters, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
 
-## Next release (`0.0.19`)
+## Completed — extensible schema
 
-### 2. `.crtm` compatibility audit and extensible schema
-- Audit `.crtm` v1 compatibility (legacy coordinate-based files, without tying naming to app versions).
-- Replace unbounded flat optional fields on `Component` (`ratings`, `actual_ohms`, `step`, …) with an extensible tagged parameter schema (or `.crtm` v3) so older readers report an actionable upgrade error instead of raw JSON errors, before adding inductors and sinusoidal sources.
+Version 0.0.19 replaces legacy connectivity inference and flat component fields with explicit node IDs and typed parameters. Only `.crtm` v3 is supported. See the [format specification](../spec/save-formats.md).
 
 ## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
 
@@ -71,7 +69,7 @@ AC analysis is a distinct frequency-domain analysis outside Timed/Live time-step
 Split or revisit a milestone if it hits any of these architectural boundaries:
 
 - **Live transient edit safety:** Keep source edits blocked for transient runs until transient source editing is separately specified. Use `TransientState::time_seconds` as the single transient clock.
-- **File schema before new device families:** Avoid adding dozens of mutually-exclusive optional fields to a flat `Component` under `.crtm` v2; establish an extensible parameter schema before inductors and sinusoidal sources.
+- **File schema before new device families:** The v3 tagged parameter schema is in place. Review versioning when adding new component types.
 - **Explicit analysis mode and transient init:** Do not infer DC vs. Transient purely from component presence once capacitor DC solving and DC-biased circuits are needed, and evaluate `StepVoltage` at `V_initial` during `t = 0⁻` DC-op initialization.
 - **Multi-step integrator state:** Trapezoidal requires prior current/derivative plus discontinuity handling; Gear 2 requires two prior steps and previous `dt` (including shortened final steps).
 - **Symbolic/numeric split before sweeps and NR:** Separate topology and validation from numeric stamping before multi-point AC sweeps and multi-iteration Newton-Raphson solves.
@@ -81,7 +79,7 @@ Split or revisit a milestone if it hits any of these architectural boundaries:
 
 ## Working principles
 
-- Preserve existing `.crtm` compatibility and the electrical meaning of existing circuits.
+- Preserve electrical meaning. Breaking file changes are permitted during 0.0.x; propose migration support from 0.1.0 and a stable documented commitment at 1.0.0.
 - Keep circuit equations separate from numerical integration choices, and keep solver behavior in `cirtam-core` rather than duplicating it in the desktop UI.
 - Give each component family or analysis a defined model, validation rules, persistence representation, diagnostics, and focused reference checks.
 - Verify claimed behavior against simple known circuits before expanding scope.
