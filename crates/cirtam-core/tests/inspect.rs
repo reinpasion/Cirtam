@@ -90,26 +90,21 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
         cli
     });
 
-    assert_eq!(divider["format_version"], 1);
+    assert_eq!(divider["format_version"], 2);
+    assert_eq!(divider["wire_segments"], 11);
     assert_eq!(divider["nets"].as_array().unwrap().len(), 4);
     assert_eq!(divider["diagnostics"], json!([]));
     near(&divider["dc_readings"][4]["voltage_volts"], 5.0);
     near(&divider["dc_readings"][3]["current_amps"], 0.005);
 
-    assert_eq!(legacy["format_version"], 1);
-    assert_eq!(
-        legacy["wire_segments"],
-        json!({"before_conversion": 4, "after_conversion": 5})
-    );
+    assert_eq!(legacy["format_version"], 2);
+    assert_eq!(legacy["wire_segments"], 5);
     assert_eq!(legacy["nets"].as_array().unwrap().len(), 2);
     near(&legacy["dc_readings"][1]["voltage_volts"], 2.0);
     near(&legacy["dc_readings"][1]["current_amps"], 0.002);
 
     assert_eq!(diagnostic["format_version"], 2);
-    assert_eq!(
-        diagnostic["wire_segments"],
-        json!({"before_conversion": 4, "after_conversion": 4})
-    );
+    assert_eq!(diagnostic["wire_segments"], 4);
     assert_eq!(diagnostic["dc_readings"], Value::Null);
     let error = &diagnostic["diagnostics"][0];
     assert_eq!(error["severity"], "serious");

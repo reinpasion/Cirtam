@@ -1034,38 +1034,7 @@ mod tests {
     }
 
     fn rc_reference() -> Circuit {
-        use cirtam_core::circuit::{Component, Point, StepSettings, Wire};
-
-        let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
-        source.rotation = 1;
-        source.label = "V1".into();
-        source.value = 0.0;
-        source.step = Some(StepSettings {
-            final_volts: 10.0,
-            transition_seconds: 0.0,
-        });
-        let mut resistor = Component::new(Kind::Resistor, Point(-1, -2));
-        resistor.label = "R1".into();
-        resistor.value = 1000.0;
-        let mut capacitor = Component::new(Kind::Capacitor, Point(4, 0));
-        capacitor.rotation = 1;
-        capacitor.label = "C1".into();
-        capacitor.value = 10e-6;
-        let mut ground = Component::new(Kind::Ground, Point(0, 6));
-        ground.rotation = 1;
-        let mut circuit = Circuit {
-            connections: None,
-            components: vec![source, resistor, capacitor, ground],
-            wires: vec![
-                Wire(Point(-6, -2), Point(-3, -2)),
-                Wire(Point(1, -2), Point(4, -2)),
-                Wire(Point(-6, 2), Point(-6, 4)),
-                Wire(Point(-6, 4), Point(4, 4)),
-                Wire(Point(4, 4), Point(4, 2)),
-            ],
-        };
-        circuit.make_connections_explicit();
-        circuit
+        persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap()
     }
 
     fn rc_voltage(previous: f64, timestep: f64) -> f64 {

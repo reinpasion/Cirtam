@@ -15,7 +15,7 @@ pub fn encode(circuit: &Circuit) -> Result<String, String> {
     circuit.validate()?;
     serde_json::to_string_pretty(&Document {
         format: "cirtam".into(),
-        version: if circuit.connections.is_some() { 2 } else { 1 },
+        version: 2,
         circuit: circuit.clone(),
     })
     .map_err(|error| error.to_string())
@@ -31,14 +31,21 @@ pub fn decode_with_version(text: &str) -> Result<(u32, Circuit), String> {
         serde_json::from_str(text).map_err(|error| error.to_string())?;
     if !matches!(
         (header["format"].as_str(), header["version"].as_u64()),
-        (Some("cirtam" | "cirmat"), Some(1)) | (Some("cirtam"), Some(2))
+        (Some("cirtam"), Some(2))
     ) {
-        return Err("Unsupported circuit file format or version.".into());
+        return Err(
+            "Unsupported circuit file format or version. Expected format \"cirtam\" version 2."
+                .into(),
+        );
     }
-    let document: Document = serde_json::from_value(header).map_err(|error| error.to_string())?;
-    if document.version == 2 && document.circuit.connections.is_none() {
+    if header["circuit"].as_object().is_some_and(|circuit| {
+        circuit
+            .get("connections")
+            .is_none_or(serde_json::Value::is_null)
+    }) {
         return Err("Version 2 requires explicit connection records.".into());
     }
+    let document: Document = serde_json::from_value(header).map_err(|error| error.to_string())?;
     document.circuit.validate_geometry()?;
     Ok((document.version, document.circuit))
 }

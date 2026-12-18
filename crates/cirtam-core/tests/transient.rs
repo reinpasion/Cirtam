@@ -4,7 +4,7 @@ use cirtam_core::transient::{TransientConfig, TransientState};
 
 #[test]
 fn transient_runs_start_at_zero_with_independent_capacitor_history() {
-    let circuit = Circuit {
+    let mut circuit = Circuit {
         components: vec![
             Component::new(Kind::Capacitor, Point(0, 0)),
             Component::new(Kind::Resistor, Point(0, 5)),
@@ -12,6 +12,7 @@ fn transient_runs_start_at_zero_with_independent_capacitor_history() {
         ],
         ..Circuit::default()
     };
+    circuit.connections.terminals = vec![vec![0, 1], vec![2, 3], vec![4, 5]];
     let mut state = TransientState::initial(&circuit);
     assert_eq!(state.time_seconds, 0.0);
     assert_eq!(state.capacitor_voltage(0), Some(0.0));
@@ -43,10 +44,11 @@ fn transient_config_requires_a_positive_finite_timestep() {
 
 #[test]
 fn backward_euler_terms_use_signed_history_without_changing_it() {
-    let circuit = Circuit {
+    let mut circuit = Circuit {
         components: vec![Component::new(Kind::Capacitor, Point(0, 0))],
         ..Circuit::default()
     };
+    circuit.connections.terminals = vec![vec![0, 1]];
     let mut state = TransientState::initial(&circuit);
     state.commit_capacitor_voltage(0, 2.0).unwrap();
     let config = TransientConfig::new(1e-3).unwrap();
@@ -64,6 +66,7 @@ fn backward_euler_reports_out_of_range_companion_terms() {
         components: vec![Component::new(Kind::Capacitor, Point(0, 0))],
         ..Circuit::default()
     };
+    circuit.connections.terminals = vec![vec![0, 1]];
     circuit.components[0].value = f64::MAX;
     let mut state = TransientState::initial(&circuit);
     state.commit_capacitor_voltage(0, 2.0).unwrap();
@@ -132,7 +135,7 @@ fn series_rc(transition_seconds: f64) -> Circuit {
     resistor.rotation = 3;
     resistor.value = 1000.0;
     let ground = Component::new(Kind::Ground, Point(-2, -2));
-    Circuit {
+    let mut circuit = Circuit {
         components: vec![source, capacitor, resistor, ground],
         wires: vec![
             Wire(Point(-2, 0), Point(-2, 6)),
@@ -140,17 +143,29 @@ fn series_rc(transition_seconds: f64) -> Circuit {
             Wire(Point(-8, 2), Point(-10, 2)),
             Wire(Point(-10, 2), Point(-10, 0)),
             Wire(Point(-6, 0), Point(-6, -2)),
-            Wire(Point(-6, -2), Point(2, -2)),
+            Wire(Point(-6, -2), Point(-4, -2)),
+            Wire(Point(-4, -2), Point(2, -2)),
             Wire(Point(2, -2), Point(2, 0)),
         ],
-        connections: None,
-    }
+        ..Default::default()
+    };
+    circuit.connections.terminals = vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]];
+    circuit.connections.wires = vec![
+        [0, 7],
+        [7, 4],
+        [5, 8],
+        [8, 2],
+        [3, 9],
+        [9, 6],
+        [6, 10],
+        [10, 1],
+    ];
+    circuit
 }
 
 #[test]
 fn first_rc_step_solves_and_commits_the_capacitor_reading() {
-    let mut circuit = series_rc(0.0);
-    circuit.make_connections_explicit();
+    let circuit = series_rc(0.0);
     let mut state = TransientState::initial(&circuit);
     let dt = TransientConfig::new(1e-3).unwrap();
 

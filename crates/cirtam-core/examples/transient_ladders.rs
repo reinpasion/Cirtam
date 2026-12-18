@@ -18,12 +18,27 @@ fn ladder(stages: i32) -> Circuit {
     });
     let mut ground = Component::new(Kind::Ground, Point(0, 10));
     ground.rotation = 1;
+    let mut next_node = 0_u64;
+    let mut alloc = || {
+        let id = next_node;
+        next_node += 1;
+        id
+    };
+    let [src_pos, src_neg] = [alloc(), alloc()];
+    let gnd = alloc();
     let mut circuit = Circuit {
         wires: vec![Wire(source.terminal(1), ground.terminal(0))],
         components: vec![source, ground],
         ..Circuit::default()
     };
+    circuit
+        .connections
+        .terminals
+        .extend([vec![src_pos, src_neg], vec![gnd]]);
+    circuit.connections.wires.push([src_neg, gnd]);
 
+    let mut prev_top = src_pos;
+    let mut prev_bot = gnd;
     for stage in 1..=stages {
         let x = 12 * stage;
         let mut resistor = Component::new(Kind::Resistor, Point(x - 6, 0));
@@ -32,6 +47,7 @@ fn ladder(stages: i32) -> Circuit {
         capacitor.rotation = 1;
         capacitor.value = 10e-6;
 
+        let [r0, r1, c0, c1, bot] = [alloc(), alloc(), alloc(), alloc(), alloc()];
         circuit.wires.extend([
             Wire(Point(x - 12, 0), resistor.terminal(0)),
             Wire(resistor.terminal(1), capacitor.terminal(0)),
@@ -39,8 +55,17 @@ fn ladder(stages: i32) -> Circuit {
             Wire(Point(x - 12, 8), Point(x, 8)),
         ]);
         circuit.components.extend([resistor, capacitor]);
+        circuit
+            .connections
+            .terminals
+            .extend([vec![r0, r1], vec![c0, c1]]);
+        circuit
+            .connections
+            .wires
+            .extend([[prev_top, r0], [r1, c0], [c1, bot], [prev_bot, bot]]);
+        prev_top = c0;
+        prev_bot = bot;
     }
-    circuit.make_connections_explicit();
     assert_eq!(circuit.components.len(), (2 * stages + 2) as usize);
     assert_eq!(circuit.wires.len(), (4 * stages + 1) as usize);
     assert!(circuit.components.len() <= 512 && circuit.wires.len() <= 2_048);

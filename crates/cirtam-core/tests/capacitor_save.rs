@@ -2,6 +2,7 @@ use cirtam_core::{
     circuit::{Circuit, Component, Kind, Point, Wire},
     diagnostics::{Location, Severity},
     persistence, solver,
+    topology::Connections,
 };
 use serde_json::{json, Value};
 
@@ -19,16 +20,21 @@ fn series_capacitor() -> Circuit {
     let mut ground = Component::new(Kind::Ground, Point(0, 6));
     ground.rotation = 1;
     let mut circuit = Circuit {
-        connections: None,
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+            wires: vec![[0, 2], [1, 5], [5, 4], [4, 6], [6, 3]],
+            ..Default::default()
+        },
         components: vec![source, capacitor, ground],
         wires: vec![
             Wire(Point(-6, -2), Point(4, -2)),
             Wire(Point(-6, 2), Point(-6, 4)),
-            Wire(Point(-6, 4), Point(4, 4)),
+            Wire(Point(-6, 4), Point(0, 4)),
+            Wire(Point(0, 4), Point(4, 4)),
             Wire(Point(4, 4), Point(4, 2)),
         ],
     };
-    circuit.make_connections_explicit();
+    circuit.connections.bends.extend([5, 6]);
     circuit
 }
 
@@ -55,8 +61,8 @@ fn wired_capacitor_round_trips_with_values_geometry_and_terminal_ids() {
         capacitor.value.to_bits(),
         circuit.components[1].value.to_bits()
     );
-    let before = circuit.connections.as_ref().unwrap();
-    let after = reopened.connections.as_ref().unwrap();
+    let before = &circuit.connections;
+    let after = &reopened.connections;
     assert_ne!(after.terminals[1][0], after.terminals[1][1]);
     assert_eq!(after.terminals, before.terminals);
     assert_eq!(after.wires, before.wires);
@@ -111,58 +117,19 @@ fn invalid_capacitor_values_load_for_repair_but_cannot_be_saved() {
 }
 
 #[test]
-fn existing_version_one_files_keep_their_values_and_connectivity() {
-    for source in [CURRENT_LOAD, DIVIDER] {
+fn bundled_examples_round_trip_with_explicit_connections() {
+    for source in [
+        CURRENT_LOAD,
+        DIVIDER,
+        include_str!("../../../examples/rc-charge.crtm"),
+    ] {
         let original: Value = serde_json::from_str(source).unwrap();
-        assert_eq!(original["version"], 1);
+        assert_eq!(original["version"], 2);
         let circuit = persistence::decode(source).unwrap();
-        assert!(circuit.connections.is_none());
-        let stored = original["circuit"]["components"].as_array().unwrap();
-        assert_eq!(stored.len(), circuit.components.len());
-        for (part, stored) in circuit.components.iter().zip(stored) {
-            assert_eq!(format!("{:?}", part.kind), stored["kind"].as_str().unwrap());
-            assert_eq!(part.value, stored["value"].as_f64().unwrap());
-            assert_eq!(stored["at"], json!([part.at.0, part.at.1]));
-            assert_eq!(
-                u64::from(part.rotation),
-                stored["rotation"].as_u64().unwrap()
-            );
-        }
-
         let saved = persistence::encode(&circuit).unwrap();
         let resaved: Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(resaved["version"], 1);
-        assert!(resaved["circuit"].get("connections").is_none());
+        assert_eq!(resaved["version"], 2);
         assert_eq!(persistence::decode(&saved).unwrap(), circuit);
-
-        let mut explicit = circuit;
-        explicit.make_connections_explicit();
-        let saved = persistence::encode(&explicit).unwrap();
-        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap()["version"], 2);
-        assert_eq!(persistence::decode(&saved).unwrap(), explicit);
-    }
-}
-
-#[test]
-fn capacitor_is_an_additive_kind_in_coordinate_based_version_one_files() {
-    let mut document: Value = serde_json::from_str(CURRENT_LOAD).unwrap();
-    document["circuit"]["components"][1] =
-        json!({"kind": "Capacitor", "at": [4, 0], "rotation": 1, "label": "C1", "value": 1e-5});
-    let circuit = persistence::decode(&document.to_string()).unwrap();
-    assert_eq!(circuit.components[1].kind, Kind::Capacitor);
-    assert_eq!(circuit.components[1].value, 1e-5);
-
-    let saved: Value = serde_json::from_str(&persistence::encode(&circuit).unwrap()).unwrap();
-    assert_eq!(saved["version"], 1);
-    assert_eq!(saved["circuit"]["components"][1]["kind"], "Capacitor");
-
-    let mut explicit = circuit;
-    explicit.make_connections_explicit();
-    let links = explicit.connections.as_ref().unwrap();
-    let [first, second] = [links.terminals[1][0], links.terminals[1][1]];
-    assert_ne!(first, second);
-    for node in [first, second] {
-        assert!(links.wires.iter().any(|ends| ends.contains(&node)));
     }
 }
 

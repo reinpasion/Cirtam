@@ -276,7 +276,7 @@ fn target_at(
     point: Point,
     pos: Pos2,
 ) -> Option<Target> {
-    let links = circuit.connections.as_ref()?;
+    let links = &circuit.connections;
     let mut nodes = links
         .endpoints(circuit)
         .filter_map(|(id, p)| (p == point).then_some(id));
@@ -334,9 +334,7 @@ fn target_at(
 
 // Distinct IDs at the same point are separate until the user reconnects them.
 fn overlapping_nodes(circuit: &Circuit, point: Point) -> Vec<Target> {
-    let Some(links) = circuit.connections.as_ref() else {
-        return Vec::new();
-    };
+    let links = &circuit.connections;
     let mut targets = Vec::new();
     for (node, position) in links.endpoints(circuit) {
         let target = Target::Node(node, point);
@@ -387,7 +385,7 @@ fn node_hit(editor: &Editor, t: Transform, pos: Pos2) -> Option<Item> {
     }
     match target_at(&editor.circuit, t, point, pos)? {
         Target::Node(id, _)
-            if !editor.circuit.connections.as_ref()?.bends.contains(&id)
+            if !editor.circuit.connections.bends.contains(&id)
                 && wiring::counts(&editor.circuit)[&id].1 > 1 =>
         {
             Some(Item::Node(id))
@@ -832,7 +830,7 @@ fn draw(
     let mut markers = HashMap::<Point, (bool, bool, usize)>::new();
     for (node, (point, count)) in wiring::counts(circuit) {
         let marker = markers.entry(point).or_default();
-        marker.0 |= count > 1 && !circuit.connections.as_ref().unwrap().bends.contains(&node);
+        marker.0 |= count > 1 && !circuit.connections.bends.contains(&node);
         marker.1 |= editor.selection.contains(&Item::Node(node));
         marker.2 += 1;
     }
@@ -896,7 +894,7 @@ fn draw(
                     painter.line_segment([t.screen(a), t.screen(b)], Stroke::new(3.5_f32, color));
                 }
                 Target::Node(node, point) => {
-                    let links = circuit.connections.as_ref().unwrap();
+                    let links = &circuit.connections;
                     let segments = || circuit.wires.iter().zip(&links.wires);
                     if segments().any(|(&wire, ids)| !ids.contains(&node) && wire.contains(point)) {
                         for (&Wire(a, b), _) in segments().filter(|(_, ids)| ids.contains(&node)) {

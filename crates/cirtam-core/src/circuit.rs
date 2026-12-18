@@ -314,8 +314,7 @@ impl Wire {
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Circuit {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub connections: Option<crate::topology::Connections>,
+    pub connections: crate::topology::Connections,
     pub components: Vec<Component>,
     pub wires: Vec<Wire>,
 }
@@ -348,9 +347,7 @@ impl Circuit {
                 return Err("Wires must have distinct endpoints within the grid.".into());
             }
         }
-        if let Some(connections) = &self.connections {
-            connections.validate(self)?;
-        }
+        self.connections.validate(self)?;
         Ok(())
     }
 }

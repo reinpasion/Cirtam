@@ -82,10 +82,11 @@ fn desktop_frame_output(
 fn terminal_numbers_clear_their_nodes_in_all_orientations() {
     let ctx = Context::default();
     let mut editor = Editor::default();
-    editor
-        .circuit
-        .components
-        .push(Component::new(Kind::Resistor, Point(0, 0)));
+    crate::wiring::add_component(
+        &mut editor.circuit,
+        Component::new(Kind::Resistor, Point(0, 0)),
+    )
+    .unwrap();
 
     for rotation in 0..4 {
         editor.circuit.components[0].rotation = rotation;
@@ -206,12 +207,16 @@ fn only_two_clicks_on_the_same_value_focus_its_editor() {
 fn wire_tool_snaps_to_component_terminals() {
     let ctx = Context::default();
     let mut editor = Editor::default();
-    editor.circuit.components = vec![
+    crate::wiring::add_component(
+        &mut editor.circuit,
         Component::new(Kind::Resistor, Point(0, 0)),
+    )
+    .unwrap();
+    crate::wiring::add_component(
+        &mut editor.circuit,
         Component::new(Kind::Ground, Point(7, 2)),
-    ];
-    editor.circuit.connections = None;
-    editor.circuit.make_connections_explicit();
+    )
+    .unwrap();
     let center = frame(&ctx, &mut editor, vec![]);
     let start = center + vec2(46.0, 1.0);
     click(&ctx, &mut editor, start);
@@ -245,13 +250,16 @@ fn route_highlights_the_same_crossing_segment_the_click_attaches_to() {
     for offset in [vec2(3.0, 0.0), vec2(0.0, 3.0)] {
         let ctx = Context::default();
         let mut editor = Editor::default();
-        editor.circuit.components = vec![Component::new(Kind::Resistor, Point(0, 5))];
+        crate::wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Resistor, Point(0, 5)),
+        )
+        .unwrap();
         editor.circuit.wires = vec![
             Wire(Point(-4, 0), Point(4, 0)),
             Wire(Point(0, -4), Point(0, 4)),
         ];
-        editor.circuit.connections = None;
-        editor.circuit.make_connections_explicit();
+        editor.circuit.connections.wires = vec![[2, 3], [4, 5]];
         editor.tool = Tool::Wire(None);
         let center = frame(&ctx, &mut editor, vec![]);
         let pin = center + vec2(-44.0, 110.0);
@@ -292,9 +300,9 @@ fn route_highlights_the_same_crossing_segment_the_click_attaches_to() {
             [[screen(a), screen(b)]]
         );
         let unrelated = editor.circuit.wires[1 - expected];
-        let separate = editor.circuit.connections.as_ref().unwrap().wires[1 - expected];
+        let separate = editor.circuit.connections.wires[1 - expected];
         click(&ctx, &mut editor, center + offset);
-        let links = editor.circuit.connections.as_ref().unwrap();
+        let links = &editor.circuit.connections;
         assert_eq!(editor.circuit.wires[expected], Wire(a, Point(0, 0)));
         assert_eq!(links.wires[expected][1], links.wires[3][1]);
         assert_eq!(editor.circuit.wires[1 - expected], unrelated);
@@ -372,13 +380,18 @@ fn sliding_uses_the_pressed_segment_and_escape_undo_and_redo_restore_geometry() 
 fn a_one_grid_wire_between_pins_is_draggable() {
     let ctx = Context::default();
     let mut editor = Editor::default();
-    editor.circuit.components = vec![
+    crate::wiring::add_component(
+        &mut editor.circuit,
         Component::new(Kind::Resistor, Point(-2, 0)),
+    )
+    .unwrap();
+    crate::wiring::add_component(
+        &mut editor.circuit,
         Component::new(Kind::Resistor, Point(3, 0)),
-    ];
+    )
+    .unwrap();
     editor.circuit.wires = vec![Wire(Point(0, 0), Point(1, 0))];
-    editor.circuit.connections = None;
-    editor.circuit.make_connections_explicit();
+    editor.circuit.connections.wires = vec![[1, 2]];
     let center = frame(&ctx, &mut editor, vec![]);
     let from = center + vec2(11.0, 0.0);
     drag(&ctx, &mut editor, from, from + vec2(0.0, -22.0));
@@ -391,10 +404,13 @@ fn a_one_grid_wire_between_pins_is_draggable() {
 fn box_direction_controls_partial_selection() {
     let ctx = Context::default();
     let mut editor = Editor::default();
-    editor.circuit.components = vec![Component::new(Kind::Resistor, Point(0, 0))];
+    crate::wiring::add_component(
+        &mut editor.circuit,
+        Component::new(Kind::Resistor, Point(0, 0)),
+    )
+    .unwrap();
     editor.circuit.wires = vec![Wire(Point(3, 1), Point(3, 5))];
-    editor.circuit.connections = None;
-    editor.circuit.make_connections_explicit();
+    editor.circuit.connections.wires = vec![[2, 3]];
     let center = frame(&ctx, &mut editor, vec![]);
     drag(
         &ctx,
@@ -462,7 +478,7 @@ fn capacitor_wiring_follows_terminal_identity_through_rotation_move_and_undo() {
         desktop_click(&ctx, &mut editor, center + vec2(x * 2.0, 66.0));
         editor.circuit.clone()
     });
-    let connections = wired.connections.as_ref().unwrap();
+    let connections = wired.connections.clone();
     let terminals = &connections.terminals[2];
     assert_eq!(connections.wires.len(), 2);
     for (terminal, wire) in terminals.iter().zip(&connections.wires) {
@@ -487,7 +503,7 @@ fn capacitor_wiring_follows_terminal_identity_through_rotation_move_and_undo() {
 
     for circuit in [&rotated, &editor.circuit] {
         circuit.validate_geometry().unwrap();
-        assert_eq!(circuit.connections.as_ref().unwrap(), connections);
+        assert_eq!(&circuit.connections, &connections);
     }
     for previous in [&rotated, &wired, &first_wire, &placed, &empty] {
         desktop_frame(&ctx, &mut editor, vec![key(Key::Z, Modifiers::COMMAND)]);
@@ -542,7 +558,7 @@ fn disconnected_overlap(extra_terminal: bool) -> Editor {
         .unwrap();
     }
     editor.circuit.wires.push(Wire(Point(0, 0), Point(-4, 0)));
-    let links = editor.circuit.connections.as_mut().unwrap();
+    let links = &mut editor.circuit.connections;
     let mut allocator = links.node_allocator();
     links
         .wires
@@ -555,13 +571,13 @@ fn double_click_reconnects_two_overlapping_nodes() {
     let ctx = Context::default();
     let mut editor = disconnected_overlap(false);
     let center = frame(&ctx, &mut editor, vec![]);
-    let before = editor.circuit.connections.as_ref().unwrap().clone();
+    let before = editor.circuit.connections.clone();
     assert_ne!(before.terminals[0][0], before.wires[0][0]);
     click(&ctx, &mut editor, center);
-    assert_eq!(editor.circuit.connections.as_ref().unwrap(), &before);
+    assert_eq!(&editor.circuit.connections, &before);
     assert!(matches!(editor.tool, Tool::Select));
     click(&ctx, &mut editor, center);
-    let after = editor.circuit.connections.as_ref().unwrap();
+    let after = &editor.circuit.connections;
     assert_eq!(after.terminals[0][0], after.wires[0][0]);
     assert_eq!(after.terminals[0][1], before.terminals[0][1]);
     assert_eq!(after.wires[0][1], before.wires[0][1]);

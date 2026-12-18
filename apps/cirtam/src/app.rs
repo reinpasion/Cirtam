@@ -110,10 +110,7 @@ enum FileAction {
 
 impl Default for Editor {
     fn default() -> Self {
-        let circuit = Circuit {
-            connections: Some(Default::default()),
-            ..Default::default()
-        };
+        let circuit = Circuit::default();
         Self {
             circuit: circuit.clone(),
             selection: HashSet::new(),
@@ -653,7 +650,7 @@ impl Editor {
     }
 
     fn load_document(&mut self, path: Option<PathBuf>) {
-        let mut circuit = if let Some(path) = &path {
+        let circuit = if let Some(path) = &path {
             match std::fs::read_to_string(path)
                 .map_err(|e| e.to_string())
                 .and_then(|text| persistence::decode(&text))
@@ -667,7 +664,6 @@ impl Editor {
         } else {
             Circuit::default()
         };
-        circuit.make_connections_explicit();
         self.saved = circuit.clone();
         self.circuit = circuit;
         self.path = path;
@@ -1899,7 +1895,6 @@ mod interaction_tests {
             circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
             ..Editor::default()
         };
-        editor.circuit.make_connections_explicit();
 
         let click_button = |editor: &mut Editor, output: &egui::FullOutput, label: &str| {
             let pos = output
@@ -2601,7 +2596,7 @@ mod interaction_tests {
             cirtam_core::circuit::Component::new(Kind::Ground, Point(8, 0)),
         )
         .unwrap();
-        let ids = &editor.circuit.connections.as_ref().unwrap().terminals;
+        let ids = &editor.circuit.connections.terminals;
         let start = Target::Node(ids[0][0], Point(0, 0));
         let end = Target::Node(ids[1][0], Point(6, 0));
         editor.tool = Tool::Wire(Some(start));
@@ -2746,17 +2741,20 @@ mod interaction_tests {
                     Wire(Point(0, 0), Point(2, 3)),
                     Wire(Point(0, 0), Point(0, -2)),
                 ],
+                connections: cirtam_core::topology::Connections {
+                    wires: vec![[0, 1], [1, 2], [1, 3]],
+                    ..Default::default()
+                },
                 ..Default::default()
             },
             ..Default::default()
         };
-        editor.circuit.make_connections_explicit();
         let original = editor.circuit.clone();
         editor.selection.insert(Item::Wire(2));
         editor.delete();
         let after = editor.circuit.clone();
         assert_eq!(after.wires, original.wires[..2]);
-        assert_eq!(after.connections.as_ref().unwrap().bends.len(), 1);
+        assert_eq!(after.connections.bends.len(), 1);
         editor.history(false);
         assert_eq!(editor.circuit, original);
         editor.history(true);
@@ -2786,8 +2784,8 @@ mod interaction_tests {
             editor.circuit.components[1].at
         );
         assert_ne!(
-            editor.circuit.connections.as_ref().unwrap().terminals[0],
-            editor.circuit.connections.as_ref().unwrap().terminals[1]
+            editor.circuit.connections.terminals[0],
+            editor.circuit.connections.terminals[1]
         );
     }
 
@@ -2808,7 +2806,6 @@ mod interaction_tests {
             circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
             ..Editor::default()
         };
-        editor.circuit.make_connections_explicit();
         let resistor = &mut editor.circuit.components[1];
         resistor.ratings.tolerance_percent = Some(5.0);
         resistor.ratings.power_watts = Some(0.25);
@@ -2900,7 +2897,6 @@ mod interaction_tests {
             circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
             ..Editor::default()
         };
-        editor.circuit.make_connections_explicit();
         editor.selection.insert(Item::Component(0));
         click_text(&mut editor, &ctx, "Edit");
         click_text(&mut editor, &ctx, "Cut");
@@ -2932,14 +2928,12 @@ mod interaction_tests {
     fn group_transforms_keep_divider_geometry_polarity_and_readings() {
         use cirtam_core::circuit::Wire;
 
-        let mut original =
-            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-        original.make_connections_explicit();
+        let original = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
         let (&bend, _) = wiring::counts(&original)
             .iter()
             .find(|(_, (point, _))| *point == Point(-6, -5))
             .unwrap();
-        assert!(wiring::simplify(&mut original, bend));
+        assert!(original.connections.bends.contains(&bend));
         let readings = solver::solve(&original).unwrap().readings;
         let selection: HashSet<_> = (0..original.components.len())
             .map(Item::Component)
@@ -3013,18 +3007,13 @@ mod interaction_tests {
 
     #[test]
     fn partial_transform_keeps_moving_terminal_ids_and_fixed_source_wiring_connected() {
-        let mut circuit =
-            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-        circuit.make_connections_explicit();
+        let circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
         let selection = HashSet::from([Item::Component(0), Item::Wire(0)]);
-        let links = circuit.connections.as_ref().unwrap();
+        let links = &circuit.connections;
         let moved = wiring::transformed(&circuit, &selection, Transform::Rotate).unwrap();
-        assert_eq!(
-            moved.connections.as_ref().unwrap().terminals,
-            links.terminals
-        );
+        assert_eq!(moved.connections.terminals, links.terminals);
         assert_eq!(moved.components[1..], circuit.components[1..]);
-        assert_eq!(moved.wires[1..circuit.wires.len()], circuit.wires[1..]);
+        assert_eq!(moved.wires[2..circuit.wires.len()], circuit.wires[2..]);
         let before = solver::solve(&circuit).unwrap();
         let after = solver::solve(&moved).unwrap();
         for (actual, expected) in after.readings.iter().zip(before.readings) {
@@ -3043,11 +3032,14 @@ mod interaction_tests {
         let mut editor = Editor {
             circuit: Circuit {
                 wires: vec![Wire(Point(99_998, 0), Point(99_998, 8))],
+                connections: cirtam_core::topology::Connections {
+                    wires: vec![[0, 1]],
+                    ..Default::default()
+                },
                 ..Circuit::default()
             },
             ..Editor::default()
         };
-        editor.circuit.make_connections_explicit();
         editor.selection.insert(Item::Wire(0));
         let before = editor.circuit.clone();
         editor.orient(Transform::Rotate);
@@ -3376,7 +3368,6 @@ mod interaction_tests {
         circuit.components[0].kind = Kind::StepVoltage;
         circuit.components[0].value = 0.0;
         circuit.components[0].step = Some(cirtam_core::circuit::StepSettings::default());
-        circuit.make_connections_explicit();
         circuit
     }
 
@@ -3522,132 +3513,11 @@ mod interaction_tests {
     }
 
     #[test]
-    fn opening_overlapping_legacy_wires_preserves_dc_readings() {
-        use cirtam_core::circuit::Wire;
-
-        let mut source = Component::new(Kind::Current, Point(-2, 0));
-        source.value = 0.002;
-        let mut load = Component::new(Kind::Resistor, Point(0, -2));
-        load.rotation = 3;
-        load.value = 1000.0;
-        let ground = Component::new(Kind::Ground, Point(2, 0));
-        let legacy = Circuit {
-            components: vec![source, load, ground],
-            // The 65 nested wires span 1 through 65 segments. Both hot
-            // terminals are interior to the longest wire on y = -4 - x.
-            wires: (-34..=30)
-                .map(|x| {
-                    let (a, b) = (Point(x, -4 - x), Point(31, -35));
-                    if x % 2 == 0 {
-                        Wire(a, b)
-                    } else {
-                        Wire(b, a)
-                    }
-                })
-                .collect(),
-            connections: None,
-        };
-        assert_eq!(legacy.wires.len(), 65);
-        let before = solver::solve(&legacy).unwrap();
-        assert_eq!(before.readings[0].voltage, -2.0);
-        assert_eq!(before.readings[1].voltage, 2.0);
-        assert_eq!(before.readings[1].current, Some(0.002));
-        assert_eq!(before.readings[1].resistor_power, Some(0.004));
-
-        let path = temp_crtm_path("overlapping-legacy-wires");
-        std::fs::write(&path, persistence::encode(&legacy).unwrap()).unwrap();
-        let mut editor = Editor::default();
-        editor.load_document(Some(path.clone()));
-        let converted = editor.circuit.clone();
-        assert!(editor.path.is_some(), "{}", editor.notice);
-        assert!(editor.save(false), "{}", editor.notice);
-        let mut reopened = Editor::default();
-        reopened.load_document(Some(path.clone()));
-        std::fs::remove_file(&path).unwrap();
-
-        assert_eq!(reopened.circuit, converted);
-        assert!(converted.connections.is_some());
-        for circuit in [&converted, &reopened.circuit] {
-            let solved = solver::solve(circuit).unwrap_or_else(|diagnostics| {
-                panic!("{} explicit segments: {diagnostics:?}", circuit.wires.len());
-            });
-            assert_eq!(circuit.wires.len(), 3);
-            assert_eq!(solved.readings.len(), before.readings.len());
-            for (actual, expected) in solved.readings.iter().zip(&before.readings) {
-                assert_eq!(actual.voltage, expected.voltage);
-                assert_eq!(actual.current, expected.current);
-                assert_eq!(actual.resistor_power, expected.resistor_power);
-            }
-        }
-    }
-
-    #[test]
-    fn opening_staggered_legacy_overlaps_stays_within_solver_limit() {
-        use cirtam_core::circuit::Wire;
-
-        let original = include_str!("../../../examples/current-load.crtm");
-        let mut legacy = persistence::decode(original).unwrap();
-        legacy.wires.splice(
-            0..1,
-            (0..2045).map(|i| {
-                let x = -4 + 2 * i;
-                Wire(Point(x, -2), Point(x + 3, -2))
-            }),
-        );
-        assert_eq!(legacy.wires.len(), 2048);
-        let before = solver::solve(&legacy).unwrap();
-
-        let path = temp_crtm_path("staggered-legacy-overlaps");
-        std::fs::write(&path, persistence::encode(&legacy).unwrap()).unwrap();
-        let mut editor = Editor::default();
-        editor.load_document(Some(path.clone()));
-        assert!(editor.path.is_some(), "{}", editor.notice);
-        assert!(editor.save(false), "{}", editor.notice);
-        let saved = std::fs::read_to_string(&path).unwrap();
-        let mut reopened = Editor::default();
-        reopened.load_document(Some(path.clone()));
-        std::fs::remove_file(&path).unwrap();
-
-        assert!(saved.contains("\"version\": 2"));
-        assert_eq!(reopened.circuit, editor.circuit);
-        let links = editor.circuit.connections.as_ref().unwrap();
-        let load_terminal = links.terminals[1][0];
-        assert_eq!(
-            links
-                .wires
-                .iter()
-                .flatten()
-                .filter(|&&node| node == load_terminal)
-                .count(),
-            2
-        );
-        for circuit in [&editor.circuit, &reopened.circuit] {
-            assert_eq!(circuit.wires.len(), 6);
-            let solved = solver::solve(circuit).unwrap();
-            assert_eq!(solved.readings.len(), before.readings.len());
-            for (actual, expected) in solved.readings.iter().zip(&before.readings) {
-                assert_eq!(actual.voltage, expected.voltage);
-                assert_eq!(actual.current, expected.current);
-            }
-        }
-        println!(
-            "{} legacy segments became {}. Source: {} V, {} A. Load: {} V, {} A.",
-            legacy.wires.len(),
-            editor.circuit.wires.len(),
-            before.readings[0].voltage,
-            before.readings[0].current.unwrap(),
-            before.readings[1].voltage,
-            before.readings[1].current.unwrap()
-        );
-    }
-
-    #[test]
     fn wired_capacitor_saves_and_reopens_for_timed_transient_runs() {
         let path = temp_crtm_path("capacitor-save");
         let original = include_str!("../../../examples/divider.crtm");
         std::fs::write(&path, original).unwrap();
-        let mut circuit = persistence::decode(original).unwrap();
-        circuit.make_connections_explicit();
+        let circuit = persistence::decode(original).unwrap();
         let mut editor = Editor {
             saved: circuit.clone(),
             circuit,
@@ -3666,7 +3536,7 @@ mod interaction_tests {
             .try_change(|c| {
                 let target = |part: usize, terminal: usize| {
                     wiring::Target::Node(
-                        c.connections.as_ref().unwrap().terminals[part][terminal],
+                        c.connections.terminals[part][terminal],
                         c.components[part].terminal(terminal),
                     )
                 };
@@ -3683,8 +3553,7 @@ mod interaction_tests {
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        let mut reopened = persistence::decode(&text).unwrap();
-        reopened.make_connections_explicit();
+        let reopened = persistence::decode(&text).unwrap();
         assert_eq!(reopened, edited);
         let part = &reopened.components[index];
         assert_eq!(
@@ -3693,8 +3562,8 @@ mod interaction_tests {
         );
         assert_eq!((part.label.as_str(), part.value), ("C1", 4.7e-6));
         assert_eq!(
-            reopened.connections.as_ref().unwrap().terminals[index],
-            edited.connections.as_ref().unwrap().terminals[index]
+            reopened.connections.terminals[index],
+            edited.connections.terminals[index]
         );
 
         editor.run();
@@ -3717,16 +3586,17 @@ mod interaction_tests {
     fn failed_capacitor_save_keeps_the_file_and_unsaved_edits_until_repaired() {
         let path = temp_crtm_path("capacitor-repair");
         let divider = include_str!("../../../examples/divider.crtm");
-        let original = divider.replacen(
-            "\"components\": [",
-            "\"components\": [{\"kind\": \"Capacitor\", \"at\": [15, 0], \"rotation\": 1, \
-             \"label\": \"C1\", \"value\": 0},",
-            1,
-        );
+        let original = divider
+            .replacen(
+                "\"components\": [",
+                "\"components\": [{\"kind\": \"Capacitor\", \"at\": [15, 0], \"rotation\": 1, \
+                 \"label\": \"C1\", \"value\": 0},",
+                1,
+            )
+            .replacen("\"terminals\": [", "\"terminals\": [[100, 101],", 1);
         assert_ne!(original, divider);
         std::fs::write(&path, &original).unwrap();
-        let mut circuit = persistence::decode(&original).unwrap();
-        circuit.make_connections_explicit();
+        let circuit = persistence::decode(&original).unwrap();
         let index = 0;
         assert_eq!(circuit.components[index].kind, Kind::Capacitor);
         let mut editor = Editor {
@@ -3799,39 +3669,9 @@ mod interaction_tests {
 
     #[test]
     fn transient_run_shows_transient_plot_while_keeping_readings_labels_diagnostics_and_history() {
-        use cirtam_core::circuit::{StepSettings, Wire};
-
         let ctx = egui::Context::default();
-        let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
-        source.rotation = 1;
-        source.label = "V1".into();
-        source.value = 0.0;
-        source.step = Some(StepSettings {
-            final_volts: 10.0,
-            transition_seconds: 0.0,
-        });
-        let mut resistor = Component::new(Kind::Resistor, Point(-1, -2));
-        resistor.label = "R1".into();
-        resistor.value = 1000.0;
-        resistor.ratings.power_watts = Some(0.01);
-        let mut capacitor = Component::new(Kind::Capacitor, Point(4, 0));
-        capacitor.rotation = 1;
-        capacitor.label = "C1".into();
-        capacitor.value = 10e-6;
-        let mut ground = Component::new(Kind::Ground, Point(0, 6));
-        ground.rotation = 1;
-        let mut rc = Circuit {
-            connections: None,
-            components: vec![source, resistor, capacitor, ground],
-            wires: vec![
-                Wire(Point(-6, -2), Point(-3, -2)),
-                Wire(Point(1, -2), Point(4, -2)),
-                Wire(Point(-6, 2), Point(-6, 4)),
-                Wire(Point(-6, 4), Point(4, 4)),
-                Wire(Point(4, 4), Point(4, 2)),
-            ],
-        };
-        rc.make_connections_explicit();
+        let mut rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        rc.components[1].ratings.power_watts = Some(0.01);
 
         let mut editor = Editor {
             circuit: rc.clone(),

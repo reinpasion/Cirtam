@@ -103,24 +103,13 @@ fn current_source_drives_resistive_load() {
 }
 
 #[test]
-fn legacy_wire_interiors_connect_component_terminals() {
-    let mut document: serde_json::Value =
-        serde_json::from_str(include_str!("../../../examples/current-load.crtm")).unwrap();
-    document["circuit"]["wires"][0] = serde_json::json!([[-8, -2], [8, -2]]);
-
-    let circuit = persistence::decode(&document.to_string()).unwrap();
-    let readings = solver::solve(&circuit).unwrap().readings;
-    near(readings[0].voltage, -2.0);
-    near(readings[1].current.unwrap(), 0.002);
-}
-
-#[test]
 fn diagnoses_missing_ground_floating_and_short() {
     let mut circuit = Circuit {
-        connections: None,
         components: vec![Component::new(Kind::Voltage, Point(0, 0))],
         wires: vec![],
+        ..Default::default()
     };
+    circuit.connections.terminals.push(vec![0, 1]);
     assert!(solver::solve(&circuit)
         .unwrap_err()
         .iter()
@@ -128,11 +117,13 @@ fn diagnoses_missing_ground_floating_and_short() {
     circuit
         .components
         .push(Component::new(Kind::Ground, Point(0, 4)));
+    circuit.connections.terminals.push(vec![2]);
     assert!(solver::solve(&circuit)
         .unwrap_err()
         .iter()
         .any(|d| d.location == Some(Location::Component(0)) && d.message.contains("floating")));
     circuit.wires.push(Wire(Point(-2, 0), Point(2, 0)));
+    circuit.connections.wires.push([0, 1]);
     assert!(solver::solve(&circuit)
         .unwrap_err()
         .iter()
@@ -151,10 +142,61 @@ fn validates_si_prefixes_and_versions() {
 }
 
 #[test]
-fn old_identifier_opens_with_unspecified_ratings_and_overloads_are_local() {
-    let renamed = include_str!("../../../examples/divider.crtm");
-    let legacy = renamed.replace("\"cirtam\"", "\"cirmat\"");
-    let mut circuit = persistence::decode(&legacy).unwrap();
+fn legacy_v1_and_cirmat_documents_are_rejected() {
+    let divider: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/divider.crtm")).unwrap();
+
+    let mut v1_explicit = divider.clone();
+    v1_explicit["version"] = 1.into();
+    assert!(persistence::decode(&v1_explicit.to_string())
+        .unwrap_err()
+        .contains("version 2"));
+
+    let mut v1_coord = v1_explicit.clone();
+    v1_coord["circuit"]
+        .as_object_mut()
+        .unwrap()
+        .remove("connections");
+    assert!(persistence::decode(&v1_coord.to_string())
+        .unwrap_err()
+        .contains("version 2"));
+
+    for version in [1, 2] {
+        let mut cirmat = divider.clone();
+        cirmat["format"] = "cirmat".into();
+        cirmat["version"] = version.into();
+        assert!(persistence::decode(&cirmat.to_string())
+            .unwrap_err()
+            .contains("Unsupported circuit file format or version"));
+    }
+
+    for version in [0, 3] {
+        let mut other = divider.clone();
+        other["version"] = version.into();
+        assert!(persistence::decode(&other.to_string())
+            .unwrap_err()
+            .contains("version 2"));
+    }
+
+    let mut missing_connections = divider;
+    missing_connections["circuit"]
+        .as_object_mut()
+        .unwrap()
+        .remove("connections");
+    assert_eq!(
+        persistence::decode(&missing_connections.to_string()).unwrap_err(),
+        "Version 2 requires explicit connection records."
+    );
+    missing_connections["circuit"]["connections"] = serde_json::Value::Null;
+    assert_eq!(
+        persistence::decode(&missing_connections.to_string()).unwrap_err(),
+        "Version 2 requires explicit connection records."
+    );
+}
+
+#[test]
+fn unspecified_ratings_and_resistor_overloads_are_local() {
+    let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
     assert!(circuit
         .components
         .iter()
@@ -189,7 +231,10 @@ fn invalid_rating_and_disconnected_wire_both_have_locations() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
     circuit.components[1].ratings.tolerance_percent = Some(-1.0);
     let wire_index = circuit.wires.len();
+    let mut alloc = circuit.connections.node_allocator();
+    let [a, b] = [alloc.allocate().unwrap(), alloc.allocate().unwrap()];
     circuit.wires.push(Wire(Point(100, 100), Point(103, 100)));
+    circuit.connections.wires.push([a, b]);
     let diagnostics = solver::solve(&circuit).unwrap_err();
     assert!(diagnostics
         .iter()
@@ -201,21 +246,14 @@ fn invalid_rating_and_disconnected_wire_both_have_locations() {
 }
 
 #[test]
-fn legacy_migration_preserves_readings_and_crossings_do_not_join_explicit_nets() {
+fn crossings_and_wire_interiors_do_not_join_explicit_nets() {
     let mut circuit = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
-    let before = solver::solve(&circuit).unwrap();
-    circuit.make_connections_explicit();
-    let migrated = solver::solve(&circuit).unwrap();
-    for (left, right) in before.readings.iter().zip(migrated.readings) {
-        near(left.voltage, right.voltage);
-        assert_eq!(left.current, right.current);
-    }
     let text = persistence::encode(&circuit).unwrap();
     assert!(text.contains("\"version\": 2"));
     assert_eq!(persistence::decode(&text).unwrap(), circuit);
 
     let index = circuit.wires.len();
-    let links = circuit.connections.as_mut().unwrap();
+    let links = &mut circuit.connections;
     let mut allocator = links.node_allocator();
     let start = allocator.allocate().unwrap();
     let end = allocator.allocate().unwrap();
@@ -230,14 +268,13 @@ fn legacy_migration_preserves_readings_and_crossings_do_not_join_explicit_nets()
 }
 
 #[test]
-fn mixed_version_v1_preserves_explicit_connections_and_saves_as_v2() {
+fn independent_coincident_nodes_stay_separate_across_save_and_reopen() {
     let source = 0;
     let load = 1;
     let mut circuit =
         persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
     assert_eq!(circuit.components[source].kind, Kind::Current);
     assert_eq!(circuit.components[load].value, 1000.0);
-    circuit.make_connections_explicit();
     near(
         solver::solve(&circuit).unwrap().readings[load]
             .current
@@ -246,7 +283,7 @@ fn mixed_version_v1_preserves_explicit_connections_and_saves_as_v2() {
     );
 
     let point = circuit.components[source].terminal(0);
-    let links = circuit.connections.as_mut().unwrap();
+    let links = &mut circuit.connections;
     assert_eq!(point, circuit.wires[1].0);
     assert_eq!(links.terminals[source][0], links.wires[1][0]);
     links.terminals[source][0] = links.node_allocator().allocate().unwrap();
@@ -255,67 +292,61 @@ fn mixed_version_v1_preserves_explicit_connections_and_saves_as_v2() {
     let v2_text = persistence::encode(&circuit).unwrap();
     let v2: serde_json::Value = serde_json::from_str(&v2_text).unwrap();
     assert_eq!(v2["version"], 2);
-    let control = persistence::decode(&v2_text).unwrap();
-    assert_eq!(control, circuit);
-    let floating_terminal = |circuit: &Circuit| {
-        solver::solve(circuit)
-            .unwrap_err()
-            .into_iter()
-            .find(|diagnostic| {
-                diagnostic.severity == Severity::Serious
-                    && diagnostic.location == Some(Location::Component(source))
-                    && diagnostic.message.starts_with("Terminal 1 is floating.")
-            })
-            .expect("source terminal 1 should be floating")
-    };
-    let expected = floating_terminal(&control);
+    let reopened = persistence::decode(&v2_text).unwrap();
+    assert_eq!(reopened, circuit);
+    let floating = solver::solve(&reopened)
+        .unwrap_err()
+        .into_iter()
+        .find(|diagnostic| {
+            diagnostic.severity == Severity::Serious
+                && diagnostic.location == Some(Location::Component(source))
+                && diagnostic.message.starts_with("Terminal 1 is floating.")
+        })
+        .expect("source terminal 1 should be floating");
+    assert!(floating.message.contains("Terminal 1 is floating."));
+}
 
-    let mut v1 = v2.clone();
-    v1["version"] = 1.into();
-    for format in ["cirtam", "cirmat"] {
-        v1["format"] = format.into();
-        let mut opened = persistence::decode(&v1.to_string()).unwrap();
-        assert_eq!(
-            opened, control,
-            "opening {format} v1 must preserve node IDs"
-        );
-        opened.make_connections_explicit();
-        assert_eq!(
-            opened, control,
-            "materializing {format} v1 must preserve node IDs"
-        );
-        assert_eq!(floating_terminal(&opened).message, expected.message);
+#[test]
+fn empty_circuit_round_trips_and_invalid_connections_are_rejected() {
+    let empty = Circuit::default();
+    let encoded = persistence::encode(&empty).unwrap();
+    assert_eq!(persistence::decode(&encoded).unwrap(), empty);
+    solver::solve(&empty).unwrap_err();
 
-        let saved = persistence::encode(&opened).unwrap();
-        let saved_header: serde_json::Value = serde_json::from_str(&saved).unwrap();
-        assert_eq!(saved_header["format"], "cirtam");
-        assert_eq!(saved_header["version"], 2);
-        let reopened = persistence::decode(&saved).unwrap();
-        assert_eq!(reopened, control);
-        assert_eq!(floating_terminal(&reopened).message, expected.message);
-    }
+    let base = persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
 
-    v1["format"] = "cirtam".into();
-    assert!(v1["circuit"]
-        .as_object_mut()
+    let mut wrong_terminal_count = base.clone();
+    wrong_terminal_count.connections.terminals.pop();
+    assert!(persistence::decode(
+        &serde_json::to_string(&serde_json::json!({
+            "format": "cirtam", "version": 2, "circuit": wrong_terminal_count
+        }))
         .unwrap()
-        .remove("connections")
-        .is_some());
-    let coordinate_only = persistence::decode(&v1.to_string()).unwrap();
-    assert_eq!(coordinate_only.components, control.components);
-    assert_eq!(coordinate_only.wires, control.wires);
-    near(
-        solver::solve(&coordinate_only).unwrap().readings[load]
-            .current
-            .unwrap(),
-        0.002,
-    );
+    )
+    .is_err());
 
-    v1["version"] = 2.into();
-    assert_eq!(
-        persistence::decode(&v1.to_string()).unwrap_err(),
-        "Version 2 requires explicit connection records."
-    );
+    let mut wrong_wire_count = base.clone();
+    wrong_wire_count.connections.wires.pop();
+    assert!(wrong_wire_count.validate_geometry().is_err());
+
+    let mut conflicting_point = base.clone();
+    conflicting_point.connections.wires[0][0] = conflicting_point.connections.terminals[0][0];
+    assert!(conflicting_point.validate_geometry().is_err());
+
+    let mut terminal_bend = base.clone();
+    terminal_bend
+        .connections
+        .bends
+        .insert(terminal_bend.connections.terminals[2][0]);
+    assert!(terminal_bend.validate_geometry().is_err());
+
+    let mut degree_one_bend = base;
+    degree_one_bend
+        .wires
+        .push(Wire(Point(20, 20), Point(22, 20)));
+    degree_one_bend.connections.wires.push([90, 91]);
+    degree_one_bend.connections.bends.insert(90);
+    assert!(degree_one_bend.validate_geometry().is_err());
 }
 
 #[test]
@@ -361,6 +392,10 @@ fn boundary_component_opens_for_repair_and_saves_once_terminals_fit() {
             "label": "R_edge",
             "value": 1000.0
         }));
+    document["circuit"]["connections"]["terminals"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!([100, 101]));
     let mut circuit = persistence::decode(&document.to_string()).unwrap();
     let edge = circuit.components.len() - 1;
     assert_eq!(
@@ -395,11 +430,12 @@ fn resistor_tolerance_overflow_is_rejected_at_validation_and_save_boundaries() {
         let error = resistor.validate_values().unwrap_err();
         assert!(error.contains("exceeds the numeric range"), "{error}");
 
-        let circuit = Circuit {
-            connections: None,
+        let mut circuit = Circuit {
             components: vec![resistor.clone()],
             wires: vec![],
+            ..Default::default()
         };
+        circuit.connections.terminals = vec![vec![0, 1]];
         assert!(persistence::encode(&circuit)
             .unwrap_err()
             .contains("exceeds the numeric range"));

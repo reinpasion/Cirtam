@@ -455,35 +455,11 @@ mod tests {
 
     fn completed_rc_snapshot(save_from: f64) -> Snapshot {
         use crate::simulation::{self, Run, State};
-        use cirtam_core::circuit::{Component, Point, StepSettings, Wire};
+        use cirtam_core::persistence;
         use std::time::{Duration, Instant};
 
-        let mut source = Component::new(cirtam_core::circuit::Kind::StepVoltage, Point(-6, 0));
-        source.rotation = 1;
-        source.value = 0.0;
-        source.step = Some(StepSettings {
-            final_volts: 10.0,
-            transition_seconds: 0.0,
-        });
-        let mut resistor = Component::new(cirtam_core::circuit::Kind::Resistor, Point(-1, -2));
-        resistor.value = 1000.0;
-        let mut capacitor = Component::new(cirtam_core::circuit::Kind::Capacitor, Point(4, 0));
-        capacitor.rotation = 1;
-        capacitor.value = 10e-6;
-        let mut ground = Component::new(cirtam_core::circuit::Kind::Ground, Point(0, 6));
-        ground.rotation = 1;
-        let mut circuit = Circuit {
-            connections: None,
-            components: vec![source, resistor, capacitor, ground],
-            wires: vec![
-                Wire(Point(-6, -2), Point(-3, -2)),
-                Wire(Point(1, -2), Point(4, -2)),
-                Wire(Point(-6, 2), Point(-6, 4)),
-                Wire(Point(-6, 4), Point(4, 4)),
-                Wire(Point(4, 4), Point(4, 2)),
-            ],
-        };
-        circuit.make_connections_explicit();
+        let circuit =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
         let settings = simulation::Settings {
             timestep: 1e-3,
             end: 2.5e-3,
@@ -633,7 +609,7 @@ mod tests {
         assert_eq!(selection.component, 2);
         assert!(!selection.current);
 
-        let dc_with_leading_ground = Circuit {
+        let mut dc_with_leading_ground = Circuit {
             components: vec![
                 cirtam_core::circuit::Component::new(
                     Kind::Ground,
@@ -650,18 +626,20 @@ mod tests {
             ],
             ..Circuit::default()
         };
+        dc_with_leading_ground.connections.terminals = vec![vec![0], vec![1, 2], vec![3, 4]];
         assert_eq!(
             TraceSelection::for_circuit(&dc_with_leading_ground, Analysis::Dc).component,
             2
         );
 
-        let ground_only = Circuit {
+        let mut ground_only = Circuit {
             components: vec![cirtam_core::circuit::Component::new(
                 Kind::Ground,
                 cirtam_core::circuit::Point(0, 0),
             )],
             ..Circuit::default()
         };
+        ground_only.connections.terminals = vec![vec![0]];
         assert_eq!(
             TraceSelection::for_circuit(&ground_only, Analysis::Dc).component,
             0

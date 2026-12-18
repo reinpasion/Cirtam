@@ -24,14 +24,9 @@ fn inspect(path: &Path) -> Result<Value, String> {
         return Err(error("Expected a regular file."));
     }
     let text = fs::read_to_string(path).map_err(|e| error(&e.to_string()))?;
-    let (format_version, mut circuit) =
+    let (format_version, circuit) =
         persistence::decode_with_version(&text).map_err(|message| error(&message))?;
-    let before = circuit.wires.len();
-    circuit.make_connections_explicit();
-    let connections = circuit
-        .connections
-        .as_ref()
-        .expect("connections materialized");
+    let connections = &circuit.connections;
     let nets: Vec<_> = solver::electrical_nets(&circuit)
         .map_err(|message| error(&message))?
         .into_iter()
@@ -77,7 +72,7 @@ fn inspect(path: &Path) -> Result<Value, String> {
     let diagnostics: Vec<_> = diagnostics.iter().map(diagnostic_json).collect();
     Ok(json!({
         "format_version": format_version,
-        "wire_segments": {"before_conversion": before, "after_conversion": circuit.wires.len()},
+        "wire_segments": circuit.wires.len(),
         "nets": nets,
         "diagnostics": diagnostics,
         "dc_readings": dc_readings

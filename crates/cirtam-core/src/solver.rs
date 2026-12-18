@@ -1,4 +1,4 @@
-use crate::circuit::{Circuit, Kind, Point, StepSettings};
+use crate::circuit::{Circuit, Kind, StepSettings};
 use crate::diagnostics::{Diagnostic, Location, Severity};
 use crate::transient::{TransientConfig, TransientState};
 use std::collections::{BTreeMap, HashMap};
@@ -493,54 +493,26 @@ fn join_ground(
 }
 
 fn electrical_nodes(circuit: &Circuit) -> (Sets, Vec<Vec<usize>>, Vec<[usize; 2]>, usize) {
-    if let Some(links) = &circuit.connections {
-        let mut indices = HashMap::new();
-        let mut index = |node| {
-            let next = indices.len();
-            *indices.entry(node).or_insert(next)
-        };
-        let terminals = links
-            .terminals
-            .iter()
-            .map(|ids| ids.iter().copied().map(&mut index).collect())
-            .collect();
-        let wires: Vec<_> = links
-            .wires
-            .iter()
-            .map(|&[a, b]| [index(a), index(b)])
-            .collect();
-        let reference = indices.len();
-        let mut nets = Sets::new(reference + 1);
-        for &[a, b] in &wires {
-            nets.join(a, b);
-        }
-        return (nets, terminals, wires, reference);
-    }
-
-    // Legacy documents join coordinates and endpoints lying on wire interiors.
-    let mut points = HashMap::<Point, usize>::new();
-    let mut index = |point| {
-        let next = points.len();
-        *points.entry(point).or_insert(next)
+    let links = &circuit.connections;
+    let mut indices = HashMap::new();
+    let mut index = |node| {
+        let next = indices.len();
+        *indices.entry(node).or_insert(next)
     };
-    let terminals = circuit
-        .components
+    let terminals = links
+        .terminals
         .iter()
-        .map(|c| c.terminals().map(&mut index).collect())
+        .map(|ids| ids.iter().copied().map(&mut index).collect())
         .collect();
-    let wires: Vec<_> = circuit
+    let wires: Vec<_> = links
         .wires
         .iter()
-        .map(|wire| [index(wire.0), index(wire.1)])
+        .map(|&[a, b]| [index(a), index(b)])
         .collect();
-    let reference = points.len();
+    let reference = indices.len();
     let mut nets = Sets::new(reference + 1);
-    for (wire, &[start, _]) in circuit.wires.iter().zip(&wires) {
-        for (&point, &id) in &points {
-            if wire.contains(point) {
-                nets.join(start, id);
-            }
-        }
+    for &[a, b] in &wires {
+        nets.join(a, b);
     }
     (nets, terminals, wires, reference)
 }

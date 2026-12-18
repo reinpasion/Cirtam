@@ -89,8 +89,7 @@ fn step_settings_reject_nonfinite_and_negative_values_at_file_boundaries() {
 
 #[test]
 fn step_voltage_source_saves_and_reopens_with_geometry_connections_and_settings() {
-    let mut circuit = step_circuit();
-    circuit.make_connections_explicit();
+    let circuit = step_circuit();
     let saved = persistence::encode(&circuit).unwrap();
     let document: Value = serde_json::from_str(&saved).unwrap();
     assert_eq!(document["version"], 2);
