@@ -26,6 +26,7 @@ pub fn decode(text: &str) -> Result<Circuit, String> {
 }
 
 pub fn decode_with_version(text: &str) -> Result<(u32, Circuit), String> {
+    let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let header: serde_json::Value =
         serde_json::from_str(text).map_err(|error| error.to_string())?;
     if !matches!(

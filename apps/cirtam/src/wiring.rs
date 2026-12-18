@@ -1,6 +1,6 @@
 use crate::app::Item;
 use cirtam_core::{
-    circuit::{Circuit, Component, Point, Wire},
+    circuit::{point_within_grid, Circuit, Component, Point, Wire},
     topology::Node,
 };
 use std::collections::{HashMap, HashSet};
@@ -20,6 +20,9 @@ impl Target {
 }
 
 pub fn add_component(circuit: &mut Circuit, component: Component) -> Result<(), String> {
+    if !component.terminals_within_grid() {
+        return Err("Component terminals must stay within the grid.".into());
+    }
     let links = circuit.connections.as_mut().unwrap();
     let mut ids = links.node_allocator();
     let terminals = component
@@ -42,6 +45,14 @@ pub fn connect(
     corners: &[Point],
     end: Target,
 ) -> Result<(), String> {
+    let joining_in_place = start.point() == end.point() && corners.is_empty();
+    if !joining_in_place
+        && (!point_within_grid(start.point())
+            || !point_within_grid(end.point())
+            || !corners.iter().copied().all(point_within_grid))
+    {
+        return Err("Wires must have distinct endpoints within the grid.".into());
+    }
     let mut allocator = None;
     let mut fresh = || {
         allocator
@@ -334,7 +345,10 @@ pub fn translated(
     for &item in selection {
         match item {
             Item::Component(index) => {
-                moved.components[index].at = moved.components[index].at.offset(delta)
+                moved.components[index].at = moved.components[index].at.offset(delta);
+                if !moved.components[index].terminals_within_grid() {
+                    return Err("A moved terminal would be outside the grid.".into());
+                }
             }
             Item::Node(node) => {
                 shifts.insert(node, positions[&node].0.offset(delta));
@@ -378,6 +392,9 @@ pub fn transformed(
     {
         let part = &mut moved.components[index];
         part.rotation = transform.rotation(part.rotation);
+        if !part.terminals_within_grid() {
+            return Err("A transformed terminal would be outside the grid.".into());
+        }
         follow_nodes(circuit, &mut moved, &HashMap::new())?;
         moved.validate_geometry()?;
         return Ok(moved);
@@ -468,7 +485,7 @@ pub fn transformed(
             part.at = map(old.at);
             part.rotation = transform.rotation(old.rotation);
             for ((from, to), node) in old.terminals().zip(part.terminals()).zip(terminals) {
-                if !(-100_000..=100_000).contains(&to.0) || !(-100_000..=100_000).contains(&to.1) {
+                if !point_within_grid(to) {
                     return Err("A transformed terminal would be outside the grid.".into());
                 }
                 move_end(node, from, to)?;
@@ -1152,5 +1169,84 @@ mod tests {
         assert_eq!(reopened.components[1].rotation, 1);
         assert_eq!(reopened.components[1].value.to_bits(), 2.2e-7_f64.to_bits());
         assert_eq!(reopened.connections, circuit.connections);
+    }
+
+    #[test]
+    fn placement_wiring_movement_and_rotation_enforce_terminal_grid_bounds() {
+        use cirtam_core::circuit::GRID_LIMIT;
+
+        let mut circuit = Circuit {
+            connections: Some(Default::default()),
+            ..Default::default()
+        };
+        assert!(add_component(
+            &mut circuit,
+            Component::new(Kind::Resistor, Point(GRID_LIMIT, 0))
+        )
+        .is_err());
+        assert!(circuit.components.is_empty());
+
+        add_component(
+            &mut circuit,
+            Component::new(Kind::Resistor, Point(GRID_LIMIT - 2, 0)),
+        )
+        .unwrap();
+        assert!(add_component(
+            &mut circuit,
+            Component::new(Kind::Ground, Point(GRID_LIMIT - 2, 4))
+        )
+        .is_ok());
+
+        // Attempting to wire to an out-of-grid point leaves circuit intact.
+        let before = circuit.clone();
+        assert!(connect(
+            &mut circuit,
+            Target::Node(1, Point(GRID_LIMIT, 0)),
+            &[],
+            Target::Interior(0, Point(GRID_LIMIT + 1, 0)),
+        )
+        .is_err());
+        assert_eq!(circuit, before);
+
+        // Moving outward beyond the grid limit is rejected.
+        assert!(translated(&circuit, &HashSet::from([Item::Component(0)]), Point(1, 0)).is_err());
+
+        // Rotating at (GRID_LIMIT - 1, 0) from vertical (rot 1) to horizontal (rot 0) pushes terminal 2 out of bounds.
+        let mut near_edge = Circuit {
+            connections: Some(Default::default()),
+            ..Default::default()
+        };
+        let mut vertical = Component::new(Kind::Resistor, Point(GRID_LIMIT - 1, 0));
+        vertical.rotation = 1;
+        add_component(&mut near_edge, vertical).unwrap();
+        assert!(transformed(
+            &near_edge,
+            &HashSet::from([Item::Component(0)]),
+            Transform::Rotate,
+        )
+        .is_err());
+
+        // Previously accepted boundary circuit at [GRID_LIMIT, 0] (terminal at GRID_LIMIT + 2) can still be repaired
+        // by either moving inward or rotating to vertical.
+        let mut boundary = Circuit {
+            components: vec![Component::new(Kind::Resistor, Point(GRID_LIMIT, 0))],
+            wires: vec![],
+            connections: None,
+        };
+        boundary.make_connections_explicit();
+        let moved_inward = translated(
+            &boundary,
+            &HashSet::from([Item::Component(0)]),
+            Point(-2, 0),
+        )
+        .unwrap();
+        assert!(moved_inward.validate().is_ok());
+        let rotated_vertical = transformed(
+            &boundary,
+            &HashSet::from([Item::Component(0)]),
+            Transform::Rotate,
+        )
+        .unwrap();
+        assert!(rotated_vertical.validate().is_ok());
     }
 }

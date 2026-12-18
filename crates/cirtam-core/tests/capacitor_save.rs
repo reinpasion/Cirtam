@@ -165,3 +165,34 @@ fn capacitor_is_an_additive_kind_in_coordinate_based_version_one_files() {
         assert!(links.wires.iter().any(|ends| ends.contains(&node)));
     }
 }
+
+#[test]
+fn dc_solve_reports_invalid_capacitor_values_and_geometry_before_mode_error() {
+    let mut bad_value = series_capacitor();
+    bad_value.components[1].value = -5.0;
+    let diagnostics = solver::solve(&bad_value).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.severity == Severity::Serious
+            && d.location == Some(Location::Component(1))
+            && d.message.contains("Capacitance must be greater than zero")),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d.message.contains("Capacitors require transient analysis")),
+        "{diagnostics:?}"
+    );
+
+    let mut bad_geometry = series_capacitor();
+    bad_geometry.components[0].rotation = 9;
+    let diagnostics = solver::solve(&bad_geometry).unwrap_err();
+    assert_eq!(diagnostics.len(), 1);
+    assert_eq!(diagnostics[0].location, None);
+    assert!(
+        diagnostics[0]
+            .message
+            .contains("Invalid component position or rotation"),
+        "{diagnostics:?}"
+    );
+}

@@ -90,8 +90,29 @@ pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
     ))
 }
 
+fn collect_value_diagnostics(circuit: &Circuit) -> Vec<Diagnostic> {
+    circuit
+        .components
+        .iter()
+        .enumerate()
+        .filter_map(|(index, component)| {
+            component
+                .validate_values()
+                .err()
+                .map(|error| Diagnostic::serious(Some(Location::Component(index)), error))
+        })
+        .collect()
+}
+
 pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
     if let Some(diagnostic) = unsupported_component(circuit) {
+        circuit
+            .validate_geometry()
+            .map_err(|error| vec![Diagnostic::serious(None, error)])?;
+        let diagnostics = collect_value_diagnostics(circuit);
+        if !diagnostics.is_empty() {
+            return Err(diagnostics);
+        }
         return Err(vec![diagnostic]);
     }
     solve_linear(circuit, None)
@@ -111,12 +132,7 @@ pub(crate) fn solve_linear(
     circuit
         .validate_geometry()
         .map_err(|error| vec![Diagnostic::serious(None, error)])?;
-    let mut diagnostics = Vec::new();
-    for (index, component) in circuit.components.iter().enumerate() {
-        if let Err(error) = component.validate_values() {
-            diagnostics.push(Diagnostic::serious(Some(Location::Component(index)), error));
-        }
-    }
+    let mut diagnostics = collect_value_diagnostics(circuit);
     if circuit.components.len() > 512 || circuit.wires.len() > 2048 {
         diagnostics.push(Diagnostic::serious(
             None,

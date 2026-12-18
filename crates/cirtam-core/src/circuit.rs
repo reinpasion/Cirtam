@@ -1,5 +1,11 @@
 use serde::{Deserialize, Serialize};
 
+pub const GRID_LIMIT: i32 = 100_000;
+
+pub fn point_within_grid(point: Point) -> bool {
+    (-GRID_LIMIT..=GRID_LIMIT).contains(&point.0) && (-GRID_LIMIT..=GRID_LIMIT).contains(&point.1)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Point(pub i32, pub i32);
 
@@ -210,6 +216,12 @@ impl Component {
     pub fn validate_values(&self) -> Result<(), String> {
         self.kind.check_value(self.value)?;
         self.ratings.validate(self.kind)?;
+        if let Some(tolerance_percent) = self.ratings.tolerance_percent {
+            let upper = self.value * (1.0 + tolerance_percent / 100.0);
+            if !upper.is_finite() {
+                return Err("The resistance tolerance range exceeds the numeric range.".into());
+            }
+        }
         if self.kind == Kind::StepVoltage {
             self.step
                 .ok_or(
@@ -274,6 +286,10 @@ impl Component {
     pub fn terminals(&self) -> impl Iterator<Item = Point> + '_ {
         (0..if self.kind == Kind::Ground { 1 } else { 2 }).map(|i| self.terminal(i))
     }
+
+    pub fn terminals_within_grid(&self) -> bool {
+        point_within_grid(self.at) && self.terminals().all(point_within_grid)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -308,6 +324,12 @@ impl Circuit {
     pub fn validate(&self) -> Result<(), String> {
         self.validate_geometry()?;
         for component in &self.components {
+            if !component.terminals_within_grid() {
+                return Err(format!(
+                    "{}: Component terminals must stay within the grid. Move or rotate it inward before saving.",
+                    component.kind.name()
+                ));
+            }
             component
                 .validate_values()
                 .map_err(|error| format!("{}: {error}", component.kind.name()))?;
@@ -316,15 +338,13 @@ impl Circuit {
     }
 
     pub fn validate_geometry(&self) -> Result<(), String> {
-        let valid_point =
-            |p: Point| (-100_000..=100_000).contains(&p.0) && (-100_000..=100_000).contains(&p.1);
         for c in &self.components {
-            if !valid_point(c.at) || c.rotation > 3 {
+            if !point_within_grid(c.at) || c.rotation > 3 {
                 return Err("Invalid component position or rotation.".into());
             }
         }
         for &Wire(a, b) in &self.wires {
-            if !valid_point(a) || !valid_point(b) || a == b {
+            if !point_within_grid(a) || !point_within_grid(b) || a == b {
                 return Err("Wires must have distinct endpoints within the grid.".into());
             }
         }

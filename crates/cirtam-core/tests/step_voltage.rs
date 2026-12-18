@@ -185,3 +185,71 @@ fn step_voltage_sources_explain_timed_transient_analysis_while_dc_sources_still_
     let divider = persistence::decode(DIVIDER).unwrap();
     solver::solve(&divider).unwrap();
 }
+
+#[test]
+fn dc_solve_and_inspector_report_invalid_transient_values_before_mode_error() {
+    let mut missing_step = step_circuit();
+    missing_step.components[0].step = None;
+    let diagnostics = solver::solve(&missing_step).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.severity == Severity::Serious
+            && d.location == Some(Location::Component(0))
+            && d.message
+                .contains("requires final voltage and transition time")),
+        "{diagnostics:?}"
+    );
+
+    let mut negative_transition = step_circuit();
+    negative_transition.components[0]
+        .step
+        .as_mut()
+        .unwrap()
+        .transition_seconds = -1.0;
+    let diagnostics = solver::solve(&negative_transition).unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| d.severity == Severity::Serious
+            && d.location == Some(Location::Component(0))
+            && d.message
+                .contains("Transition time must be finite and zero or greater")),
+        "{diagnostics:?}"
+    );
+
+    let mut document: Value = serde_json::from_str(DIVIDER).unwrap();
+    document["circuit"]["components"][1] = json!({
+        "kind": "Capacitor",
+        "at": [-1, -5],
+        "rotation": 0,
+        "label": "C1",
+        "value": -5.0
+    });
+    let path = std::env::temp_dir().join(format!(
+        "cirtam-inspect-bad-cap-{}.crtm",
+        std::process::id()
+    ));
+    std::fs::write(&path, document.to_string()).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cirtam-inspect"))
+        .arg(&path)
+        .output()
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["dc_readings"], Value::Null);
+    assert_eq!(
+        report["diagnostics"][0]["location"],
+        json!({"kind": "component", "index": 1})
+    );
+    let message = report["diagnostics"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Capacitance must be greater than zero"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("Capacitors require transient analysis"),
+        "{message}"
+    );
+}

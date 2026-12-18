@@ -344,3 +344,83 @@ fn stored_resistance_drives_dc_and_round_trips_without_resampling() {
         );
     }
 }
+
+#[test]
+fn boundary_component_opens_for_repair_and_saves_once_terminals_fit() {
+    use cirtam_core::circuit::GRID_LIMIT;
+
+    let mut document: serde_json::Value =
+        serde_json::from_str(include_str!("../../../examples/divider.crtm")).unwrap();
+    document["circuit"]["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({
+            "kind": "Resistor",
+            "at": [GRID_LIMIT, 0],
+            "rotation": 0,
+            "label": "R_edge",
+            "value": 1000.0
+        }));
+    let mut circuit = persistence::decode(&document.to_string()).unwrap();
+    let edge = circuit.components.len() - 1;
+    assert_eq!(
+        circuit.components[edge].terminal(1),
+        Point(GRID_LIMIT + 2, 0)
+    );
+
+    let save_error = persistence::encode(&circuit).unwrap_err();
+    assert!(
+        save_error.contains("terminals must stay within the grid"),
+        "{save_error}"
+    );
+
+    let mut rotated = circuit.clone();
+    rotated.components[edge].rotation = 1;
+    assert!(persistence::encode(&rotated).is_ok());
+
+    circuit.components[edge].at = Point(GRID_LIMIT - 2, 0);
+    assert!(persistence::encode(&circuit).is_ok());
+}
+
+#[test]
+fn resistor_tolerance_overflow_is_rejected_at_validation_and_save_boundaries() {
+    let mut resistor = Component::new(Kind::Resistor, Point(0, 0));
+    resistor.value = 1.5e308;
+    resistor.ratings.tolerance_percent = Some(0.0);
+    resistor.validate_values().unwrap();
+
+    resistor.ratings.tolerance_percent = Some(50.0);
+    for actual in [None, Some(1.7e308)] {
+        resistor.actual_ohms = actual;
+        let error = resistor.validate_values().unwrap_err();
+        assert!(error.contains("exceeds the numeric range"), "{error}");
+
+        let circuit = Circuit {
+            connections: None,
+            components: vec![resistor.clone()],
+            wires: vec![],
+        };
+        assert!(persistence::encode(&circuit)
+            .unwrap_err()
+            .contains("exceeds the numeric range"));
+    }
+}
+
+#[test]
+fn utf8_bom_prefixed_circuits_decode_without_emitting_a_bom_on_save() {
+    let divider = include_str!("../../../examples/divider.crtm");
+    let expected = persistence::decode(divider).unwrap();
+    let with_bom = format!("\u{FEFF}{divider}");
+    let decoded = persistence::decode(&with_bom).unwrap();
+    assert_eq!(decoded, expected);
+
+    let saved = persistence::encode(&decoded).unwrap();
+    assert!(!saved.starts_with('\u{FEFF}'));
+
+    assert!(persistence::decode(&format!("\u{FEFF}\u{FEFF}{divider}")).is_err());
+    assert!(
+        persistence::decode("\u{FEFF}{\"format\":\"cirtam\",\"version\":99,\"circuit\":{}}")
+            .is_err()
+    );
+    assert!(persistence::decode("\u{FEFF}{not json").is_err());
+}

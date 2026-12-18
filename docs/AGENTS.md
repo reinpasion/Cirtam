@@ -33,3 +33,7 @@ The initial foundation is a graphical editor, linear DC operating-point analysis
 - Track each accepted audit finding separately in the issue tracker when one exists, or in a dedicated record under `docs/` rather than mixing closed point-in-time audit logs into living specifications in `spec/`. Include reproduction steps and expected behavior, and close it after the reproduction and relevant regression checks pass. Record outstanding limitations and follow-up work in the existing tracker when available.
 - Update documentation when its corresponding behavior changes. Mark future ideas as proposals.
 - Keep [README.md](../README.md) concise: edit its opening capability summary, Limitations, Project folder explanation, and Version sections when major capabilities or releases change, and record individual per-release features, fixes, and updates in the [version history](version.md).
+
+## Planning
+
+- During planning and technical discussions, follow the educational guidelines in `docs/learning.md`.
