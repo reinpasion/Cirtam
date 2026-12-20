@@ -1,6 +1,7 @@
 use super::{ClipboardAction, Editor, FileAction, Item, Simulation, Tool, DIM};
 use crate::{
     simulation::{Mode, State},
+    simulation_ui,
     wiring::Transform,
 };
 use eframe::egui::{self, vec2, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui};
@@ -9,6 +10,10 @@ const BUTTON: f32 = 28.0;
 const GAP: f32 = 2.0;
 const SEPARATOR: f32 = 11.0;
 const OVERFLOW: f32 = BUTTON + GAP;
+// Fixed width fits the widest option ("DC Operating Point") so switching Auto (DC)
+// <-> Auto (Transient) never shifts adjacent toolbar controls.
+const ANALYSIS_COMBO_WIDTH: f32 = 152.0;
+const ANALYSIS_CONTROL: f32 = ANALYSIS_COMBO_WIDTH + GAP * 2.0;
 // Start and End labels plus two compact drag fields, with the separator before them.
 const TIMED_FIELDS: f32 = 250.0;
 
@@ -57,7 +62,7 @@ fn hidden_groups(width: f32, timed: bool) -> usize {
             let (count, buttons) =
                 shown.fold((0, 0.0), |(n, w), (_, g)| (n + 1, w + group_width(g)));
             let overflow = if hidden > 0 { OVERFLOW } else { 0.0 };
-            buttons + SEPARATOR * (count - 1) as f32 + fields + overflow <= width
+            buttons + SEPARATOR * (count - 1) as f32 + ANALYSIS_CONTROL + fields + overflow <= width
         })
         .unwrap_or(OVERFLOW_ORDER.len())
 }
@@ -187,6 +192,7 @@ impl Editor {
                     self.cmd_button(ui, cmd);
                 }
             }
+            self.analysis_selector(ui);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if hidden > 0 {
                     self.overflow_menu(ui, hidden);
@@ -207,6 +213,37 @@ impl Editor {
                 }
             });
         });
+    }
+
+    fn analysis_selector(&mut self, ui: &mut Ui) {
+        let auto_resolved = self.auto_resolved_analysis();
+        let can_change = self.can_change_analysis();
+        let mut selected = self.sampling.analysis;
+        let current_label = simulation_ui::analysis_preference_label(selected, auto_resolved);
+        let current_tip = simulation_ui::analysis_preference_tooltip(selected, auto_resolved);
+        ui.add_space(GAP);
+        ui.add_enabled_ui(can_change, |ui| {
+            let combo = egui::ComboBox::from_id_salt("toolbar-analysis")
+                .width(ANALYSIS_COMBO_WIDTH)
+                .selected_text(current_label)
+                .show_ui(ui, |ui| {
+                    for preference in simulation_ui::ANALYSIS_OPTIONS {
+                        let label =
+                            simulation_ui::analysis_preference_label(preference, auto_resolved);
+                        let tip =
+                            simulation_ui::analysis_preference_tooltip(preference, auto_resolved);
+                        ui.selectable_value(&mut selected, preference, label)
+                            .on_hover_text(tip);
+                    }
+                });
+            combo
+                .response
+                .on_hover_text(current_tip)
+                .on_disabled_hover_text(simulation_ui::ACTIVE_RUN_ANALYSIS_BLOCKED_TIP);
+        });
+        if selected != self.sampling.analysis {
+            self.set_analysis_preference(selected);
+        }
     }
 
     fn cmd_button(&mut self, ui: &mut Ui, cmd: Cmd) {
@@ -618,5 +655,66 @@ mod tests {
         );
         assert!(!editor.cmd_enabled(Rotate));
         assert!(editor.cmd_active(Select) && !editor.cmd_active(Wire));
+    }
+
+    #[test]
+    fn toolbar_analysis_dropdown_keeps_fixed_width_across_auto_and_manual_labels() {
+        use cirtam_core::analysis::AnalysisPreference;
+        use cirtam_core::circuit::{Component, Kind, Point};
+
+        let ctx = egui::Context::default();
+        crate::style::apply(&ctx);
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1180.0, 700.0))),
+            ..Default::default()
+        };
+
+        let combo_width = |editor: &mut Editor, expected_label: &str| -> f32 {
+            let mut last = egui::FullOutput::default();
+            for _ in 0..2 {
+                last = ctx.run(raw.clone(), |ctx| editor.top(ctx));
+            }
+            let text_pos = last
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == expected_label => {
+                        Some(Rect::from_min_size(text.pos, text.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing toolbar label {expected_label}"));
+            // Find the smallest enclosing widget rect around the ComboBox label.
+            last.shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Rect(rect)
+                        if rect.rect.contains(text_pos) && rect.rect.width() < 400.0 =>
+                    {
+                        Some(rect.rect.width())
+                    }
+                    _ => None,
+                })
+                .fold(f32::INFINITY, f32::min)
+        };
+
+        let mut editor = Editor::default();
+        let auto_dc = combo_width(&mut editor, "Auto (DC)");
+        assert!(auto_dc.is_finite());
+
+        crate::wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Capacitor, Point(0, 0)),
+        )
+        .unwrap();
+        let auto_transient = combo_width(&mut editor, "Auto (Transient)");
+        editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint);
+        let manual_dc = combo_width(&mut editor, "DC Operating Point");
+        editor.set_analysis_preference(AnalysisPreference::Transient);
+        let manual_transient = combo_width(&mut editor, "Transient");
+
+        assert_eq!(auto_dc, auto_transient);
+        assert_eq!(auto_dc, manual_dc);
+        assert_eq!(auto_dc, manual_transient);
     }
 }

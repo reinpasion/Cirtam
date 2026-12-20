@@ -32,11 +32,14 @@ terminal voltages are known, report their difference using the convention above.
 If opening the capacitor branch leaves a node voltage undetermined,
 report a floating-node diagnostic for the affected node.
 
-> **Implementation status (0.0.19).** DC-only solves through `solver::solve`
-> and `cirtam-inspect` still reject circuits containing capacitors. Desktop
-> Timed and Live runs select transient analysis for these circuits. Capacitor
-> DC operating-point solving is planned alongside explicit mode selection.
-> [Explicit analysis mode milestone](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization)
+Desktop **DC Operating Point**, `solver::solve` and `cirtam-inspect` share
+this rule. Capacitance must still be positive and finite. A solved capacitor
+reports 0 W. For example, two series capacitors with no other connection
+at their midpoint leave that voltage undetermined in DC.
+
+**Auto** selects Transient when a capacitor is present. To inspect the
+DC solution of the reference circuit, replace the step source with a
+constant 10 V source and select DC Operating Point.
 
 ## First transient case
 

@@ -1,8 +1,9 @@
 use crate::{
-    simulation::{self, Analysis, Run, Sample, Settings, State},
+    simulation::{self, Run, Sample, Settings, State},
     simulation_ui,
     wiring::{self, Target, Transform},
 };
+use cirtam_core::analysis::{AnalysisKind, AnalysisPreference};
 use cirtam_core::topology::Node;
 use cirtam_core::{
     circuit::{Circuit, Component, ComponentParams, Kind, Point},
@@ -79,7 +80,7 @@ pub struct Editor {
     sampling: Settings,
     trace: simulation_ui::TraceSelection,
     cpu: crate::telemetry::CpuUsage,
-    last_solve: Option<(Analysis, Duration)>,
+    last_solve: Option<(AnalysisKind, Duration)>,
     pub view: crate::canvas::View,
     pub notice: String,
     undo: VecDeque<Circuit>,
@@ -227,6 +228,35 @@ impl Editor {
         }
     }
 
+    pub(crate) fn auto_resolved_analysis(&self) -> AnalysisKind {
+        AnalysisPreference::Auto.resolve(&self.circuit)
+    }
+
+    pub(crate) fn resolved_analysis(&self) -> AnalysisKind {
+        self.sampling.analysis.resolve(&self.circuit)
+    }
+
+    pub(crate) fn can_change_analysis(&self) -> bool {
+        !self
+            .active_run()
+            .is_some_and(|run| matches!(run.snapshot.state, State::Running | State::Paused))
+    }
+
+    pub(crate) fn set_analysis_preference(&mut self, preference: AnalysisPreference) -> bool {
+        if !self.can_change_analysis() || self.sampling.analysis == preference {
+            return false;
+        }
+        self.sampling.analysis = preference;
+        // Clear finished simulation results and timing without touching schematic, undo, or unsaved state.
+        if !self.design() {
+            self.simulation = Simulation::Design;
+            self.trace = simulation_ui::TraceSelection::default();
+            self.details = None;
+        }
+        self.last_solve = None;
+        true
+    }
+
     fn run(&mut self) {
         if let Simulation::Active(run) = &mut self.simulation {
             run.resume();
@@ -236,7 +266,8 @@ impl Editor {
             self.notice = "Finish the wire or press Esc to cancel before running.".into();
             return;
         }
-        match Run::start(self.circuit.clone(), &self.sampling) {
+        let analysis = self.resolved_analysis();
+        match Run::start(self.circuit.clone(), analysis, &self.sampling) {
             Ok(run) => {
                 self.clear_interaction();
                 self.notice.clear();
@@ -479,17 +510,17 @@ impl Editor {
                     let failed = self.active_run().is_some_and(|run| run.snapshot.state == State::Failed);
                     let analysis = self
                         .active_run()
-                        .map_or(Analysis::Dc, |run| run.snapshot.analysis);
+                        .map_or_else(|| self.resolved_analysis(), |run| run.snapshot.analysis);
                     let Some(sample) = self.latest_sample() else {
                         ui.label(match (failed, analysis) {
-                            (true, Analysis::Dc) => {
+                            (true, AnalysisKind::DcOperatingPoint) => {
                                 "DC solve failed before the first reading. See Diagnostics."
                             }
-                            (false, Analysis::Dc) => "Waiting for a DC reading.",
-                            (true, Analysis::Transient) => {
+                            (false, AnalysisKind::DcOperatingPoint) => "Waiting for a DC reading.",
+                            (true, AnalysisKind::Transient) => {
                                 "Transient step failed before the first reading. See Diagnostics."
                             }
-                            (false, Analysis::Transient) => "Waiting for a transient reading.",
+                            (false, AnalysisKind::Transient) => "Waiting for a transient reading.",
                         });
                         return;
                     };
@@ -507,12 +538,12 @@ impl Editor {
                     detail_row(ui, "Voltage", format!("{} V", display_number(reading.voltage)));
                     if let Some(current) = reading.current {
                         detail_row(ui, "Current", format!("{} A", display_number(current)));
-                        let power = reading.resistor_power.unwrap_or(reading.voltage * current);
+                        let power = reading.power().expect("current implies defined power");
                         let label = match (analysis, kind == Kind::Resistor) {
-                            (Analysis::Dc, true) => "DC dissipation",
-                            (Analysis::Dc, false) => "DC power",
-                            (Analysis::Transient, true) => "Transient dissipation",
-                            (Analysis::Transient, false) => "Transient power",
+                            (AnalysisKind::DcOperatingPoint, true) => "DC dissipation",
+                            (AnalysisKind::DcOperatingPoint, false) => "DC power",
+                            (AnalysisKind::Transient, true) => "Transient dissipation",
+                            (AnalysisKind::Transient, false) => "Transient power",
                         };
                         let value = if power.is_finite() {
                             format!("{} W", display_number(power))
@@ -715,6 +746,8 @@ impl Editor {
         self.path = path;
         self.undo.clear();
         self.redo.clear();
+        self.sampling.analysis = AnalysisPreference::Auto;
+        self.last_solve = None;
         self.clear_interaction();
         self.view = Default::default();
         self.notice.clear();
@@ -967,9 +1000,35 @@ impl Editor {
                     }
                     if ui.add_enabled(!self.design(), item("Stop", "Esc")).clicked() { self.stop(); ui.close_menu(); }
                     ui.separator();
+                    let auto_resolved = self.auto_resolved_analysis();
+                    ui.label(egui::RichText::new("Analysis").weak());
+                    ui.add_enabled_ui(self.can_change_analysis(), |ui| {
+                        for preference in simulation_ui::ANALYSIS_OPTIONS {
+                            let label = simulation_ui::analysis_preference_label(preference, auto_resolved);
+                            let tip = simulation_ui::analysis_preference_tooltip(preference, auto_resolved);
+                            let response = checked_menu_item(ui, label, self.sampling.analysis == preference)
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text(simulation_ui::ACTIVE_RUN_ANALYSIS_BLOCKED_TIP);
+                            if response.clicked() {
+                                self.set_analysis_preference(preference);
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    ui.label(egui::RichText::new("Run mode").weak());
                     ui.add_enabled_ui(self.design(), |ui| {
-                        for (mode, label) in [(simulation::Mode::Live, "Live"), (simulation::Mode::Timed, "Timed")] {
-                            if checked_menu_item(ui, label, self.sampling.mode == mode).clicked() { self.sampling.mode = mode; ui.close_menu(); }
+                        for (mode, label, tip) in [
+                            (simulation::Mode::Live, "Live", "Run continuously until stopped. Supports live source edits during DC analysis."),
+                            (simulation::Mode::Timed, "Timed", "Run from 0 s to the configured end time and stop automatically."),
+                        ] {
+                            let response = checked_menu_item(ui, label, self.sampling.mode == mode)
+                                .on_hover_text(tip)
+                                .on_disabled_hover_text("Stop the simulation to change run mode.");
+                            if response.clicked() {
+                                self.sampling.mode = mode;
+                                ui.close_menu();
+                            }
                         }
                     });
                     ui.separator();
@@ -1188,8 +1247,7 @@ impl Editor {
             let analysis = self
                 .active_run()
                 .map(|run| run.snapshot.analysis)
-                .or_else(|| self.last_solve.map(|(analysis, _)| analysis))
-                .unwrap_or(Analysis::Dc);
+                .unwrap_or_else(|| self.resolved_analysis());
             let name = analysis_name(analysis);
             let cpu = self.cpu.percent.map_or_else(
                 || "Cirtam CPU —".into(),
@@ -1280,16 +1338,36 @@ impl Editor {
     }
 
     fn settings_window(&mut self, ctx: &egui::Context) {
-        if self.settings_open && !self.design() {
+        if !self.design() {
             self.settings_open = false;
+            return;
+        }
+        if !self.settings_open {
+            return;
         }
         let mut open = self.settings_open;
+        let auto_resolved = self.auto_resolved_analysis();
+        let resolved = self.resolved_analysis();
+        let can_change_analysis = self.can_change_analysis();
+        let mut selected_analysis = self.sampling.analysis;
         egui::Window::new("Simulation settings")
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .show(ctx, |ui| simulation_ui::settings(ui, &mut self.sampling));
+            .show(ctx, |ui| {
+                simulation_ui::settings(
+                    ui,
+                    &mut self.sampling,
+                    &mut selected_analysis,
+                    auto_resolved,
+                    resolved,
+                    can_change_analysis,
+                )
+            });
         self.settings_open = open;
+        if selected_analysis != self.sampling.analysis {
+            self.set_analysis_preference(selected_analysis);
+        }
     }
 
     fn confirm(&mut self, ctx: &egui::Context) {
@@ -1497,10 +1575,10 @@ fn write_save(path: &std::path::Path, text: &str) -> std::io::Result<()> {
     result
 }
 
-fn analysis_name(analysis: Analysis) -> &'static str {
+fn analysis_name(analysis: AnalysisKind) -> &'static str {
     match analysis {
-        Analysis::Dc => "DC",
-        Analysis::Transient => "transient",
+        AnalysisKind::DcOperatingPoint => "DC",
+        AnalysisKind::Transient => "transient",
     }
 }
 
@@ -1526,6 +1604,7 @@ pub fn display_metric(value: f64) -> String {
 }
 
 pub fn display_number(value: f64) -> String {
+    let value = if value == 0.0 { 0.0 } else { value };
     let magnitude = value.abs();
     if magnitude != 0.0 && !(0.001..100_000.0).contains(&magnitude) {
         format!("{value:.5e}")
@@ -3579,7 +3658,7 @@ mod interaction_tests {
         assert_eq!(sample.solution.readings[0].voltage, 10.0);
         assert_eq!(
             editor.active_run().unwrap().snapshot.analysis,
-            Analysis::Transient
+            AnalysisKind::Transient
         );
         assert_eq!(editor.circuit, edited);
 
@@ -3705,13 +3784,19 @@ mod interaction_tests {
         });
         assert_eq!(editor.circuit, edited);
         let snapshot = &editor.active_run().unwrap().snapshot;
-        assert_eq!(snapshot.analysis, Analysis::Transient);
+        assert_eq!(snapshot.analysis, AnalysisKind::Transient);
         assert_eq!(snapshot.state, State::Completed);
         let reading = snapshot.latest.as_ref().unwrap().solution.readings[index];
         assert!(reading.voltage.abs() < 1e-12);
-        let diagnostic = solver::solve(&edited).unwrap_err().remove(0);
-        assert_eq!(diagnostic.severity, Severity::Serious);
-        assert_eq!(diagnostic.location, Some(Location::Component(index)));
+        let diagnostics = solver::solve(&edited).unwrap_err();
+        assert!(
+            diagnostics.iter().any(|diagnostic| {
+                diagnostic.severity == Severity::Serious
+                    && diagnostic.location == Some(Location::Component(index))
+                    && diagnostic.message.contains("floating")
+            }),
+            "{diagnostics:?}"
+        );
     }
 
     #[test]
@@ -3866,7 +3951,7 @@ mod interaction_tests {
         assert!(has_substring(&transient_output, "Transient dissipation of"));
 
         let run = editor.active_run().unwrap();
-        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
         assert_eq!(
             run.snapshot
                 .history
@@ -4090,6 +4175,505 @@ mod interaction_tests {
             assert!(editor.notice.contains(expected), "{}", editor.notice);
             assert_eq!(editor.circuit, before);
             assert!(editor.undo.is_empty());
+        }
+    }
+
+    #[test]
+    fn analysis_auto_updates_on_edits_and_undo_while_manual_selection_persists() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+        let initial = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&initial, "Auto (DC)"));
+        assert!(shows_text(&initial, "Last DC —"));
+
+        // Adding a capacitor updates Auto resolution and status bar immediately.
+        editor
+            .try_change(|c| wiring::add_component(c, Component::new(Kind::Capacitor, Point(0, 0))))
+            .unwrap();
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::Transient);
+        let with_cap = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&with_cap, "Auto (Transient)"));
+        assert!(shows_text(&with_cap, "Last transient —"));
+
+        // Undo and Redo refresh Auto resolution without altering preference.
+        editor.history(false);
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+        let undone = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&undone, "Auto (DC)"));
+        assert!(shows_text(&undone, "Last DC —"));
+
+        editor.history(true);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::Transient);
+        assert!(shows_text(
+            &frame(&mut editor, &ctx, vec![]),
+            "Auto (Transient)"
+        ));
+
+        // Switching to manual DC does not modify schematic, undo/redo, or unsaved status.
+        editor.saved = editor.circuit.clone();
+        let undo_before = editor.undo.clone();
+        let redo_before = editor.redo.clone();
+        let circuit_before = editor.circuit.clone();
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        assert_eq!(editor.circuit, circuit_before);
+        assert_eq!(editor.saved, editor.circuit);
+        assert_eq!(editor.undo, undo_before);
+        assert_eq!(editor.redo, redo_before);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+        assert!(shows_text(
+            &frame(&mut editor, &ctx, vec![]),
+            "DC Operating Point"
+        ));
+
+        // Manual selection persists when transient components are removed and re-added.
+        editor.selection.insert(Item::Component(0));
+        editor.delete();
+        assert_eq!(
+            editor.sampling.analysis,
+            AnalysisPreference::DcOperatingPoint
+        );
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+        editor
+            .try_change(|c| {
+                wiring::add_component(c, Component::new(Kind::StepVoltage, Point(0, 0)))
+            })
+            .unwrap();
+        assert_eq!(
+            editor.sampling.analysis,
+            AnalysisPreference::DcOperatingPoint
+        );
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+    }
+
+    #[test]
+    fn analysis_changes_block_during_active_run_and_invalidate_completed_or_failed_results() {
+        let ctx = egui::Context::default();
+        let divider = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: divider.clone(),
+            saved: divider,
+            sampling: Settings {
+                mode: simulation::Mode::Live,
+                timestep: 60.0,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+        editor.settings_open = true;
+
+        // Running & Paused: analysis changes are blocked and already-open Settings closes.
+        editor.run();
+        let _ = frame(&mut editor, &ctx, vec![]);
+        assert!(!editor.settings_open);
+        assert!(!editor.can_change_analysis());
+        assert!(!editor.set_analysis_preference(AnalysisPreference::Transient));
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
+
+        let Simulation::Active(run) = &mut editor.simulation else {
+            panic!("expected active Live run")
+        };
+        run.pause();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Paused);
+        assert!(!editor.can_change_analysis());
+        assert!(!editor.set_analysis_preference(AnalysisPreference::Transient));
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert!(!editor.design());
+
+        // Stop, make an unsaved edit + undo entry + notice, then run Timed to Completed.
+        editor.stop();
+        editor.change(|c| {
+            c.components[0].params = ComponentParams::Voltage { volts: 12.0 };
+        });
+        let edited = editor.circuit.clone();
+        let undo_before = editor.undo.clone();
+        let redo_before = editor.redo.clone();
+        editor.sampling.mode = simulation::Mode::Timed;
+        editor.sampling.timestep = 0.1;
+        editor.sampling.end = 0.2;
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(0, false);
+        editor.notice = "Keep unrelated notice".into();
+        let completed_out = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&completed_out, "DC operating-point samples"));
+        assert!(editor.last_solve.is_some());
+
+        // Reselecting the already-selected preference is a no-op and keeps results intact.
+        assert!(editor.can_change_analysis());
+        assert!(!editor.set_analysis_preference(AnalysisPreference::Auto));
+        assert!(!editor.design());
+        assert!(editor.latest_sample().is_some());
+        assert!(editor.last_solve.is_some());
+
+        // Switching Completed -> Transient clears run, plot, details, last_solve; preserves circuit/undo/dirty/notice.
+        assert!(editor.set_analysis_preference(AnalysisPreference::Transient));
+        assert!(editor.design());
+        assert!(editor.latest_sample().is_none());
+        assert!(editor.solution().is_none());
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.details.is_none());
+        assert!(editor.last_solve.is_none());
+        assert_eq!(editor.circuit, edited);
+        assert_ne!(editor.saved, editor.circuit);
+        assert_eq!(editor.undo, undo_before);
+        assert_eq!(editor.redo, redo_before);
+        assert_eq!(editor.notice, "Keep unrelated notice");
+        let after_switch = frame(&mut editor, &ctx, vec![]);
+        assert!(!shows_text(&after_switch, "DC operating-point samples"));
+        assert!(shows_text(&after_switch, "Last transient —"));
+
+        // Failed manual DC on StepVoltage: switching via Simulation menu clears diagnostics and returns to Design.
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        editor.circuit = rc.clone();
+        editor.saved = rc;
+        editor.undo.clear();
+        editor.redo.clear();
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Failed);
+        assert!(!editor.current_diagnostics().is_empty());
+        assert!(editor.can_change_analysis());
+
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Auto (Transient)");
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert!(editor.design());
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.latest_sample().is_none());
+        assert!(editor.last_solve.is_none());
+        assert_eq!(editor.saved, editor.circuit);
+        assert!(editor.undo.is_empty());
+    }
+
+    #[test]
+    fn document_lifecycle_resets_to_auto_on_new_and_open_but_preserves_on_failed_open() {
+        let valid_path = temp_crtm_path("analysis-open-ok");
+        let bad_path = temp_crtm_path("analysis-open-bad");
+        std::fs::write(&valid_path, include_str!("../../../examples/divider.crtm")).unwrap();
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+
+        let mut editor = Editor::default();
+        assert!(editor.set_analysis_preference(AnalysisPreference::Transient));
+        editor.last_solve = Some((AnalysisKind::Transient, Duration::from_millis(1)));
+
+        // Failed open keeps manual preference and existing last_solve.
+        editor.load_document(Some(bad_path.clone()));
+        assert!(editor.notice.starts_with("Open failed."));
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Transient);
+        assert!(editor.last_solve.is_some());
+
+        // Successful open resets preference to Auto and clears last_solve.
+        editor.load_document(Some(valid_path.clone()));
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+        assert!(editor.last_solve.is_none());
+
+        // New document also resets manual preference back to Auto.
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        editor.last_solve = Some((AnalysisKind::DcOperatingPoint, Duration::from_millis(2)));
+        editor.load_document(None);
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert!(editor.last_solve.is_none());
+
+        let _ = std::fs::remove_file(valid_path);
+        let _ = std::fs::remove_file(bad_path);
+    }
+
+    #[test]
+    fn status_bar_never_shows_stale_timing_and_avoids_repeating_toolbar_preference() {
+        let ctx = egui::Context::default();
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: rc.clone(),
+            saved: rc,
+            sampling: Settings {
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 2e-3,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+
+        // Before running, status bar shows resolved Transient label, not hardcoded DC.
+        let before = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&before, "Last transient —"));
+        assert!(!shows_text(&before, "Last DC —"));
+        // "Auto (Transient)" appears only once (in the toolbar dropdown, not repeated in the status bar).
+        let auto_count = before
+            .shapes
+            .iter()
+            .filter(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == "Auto (Transient)"
+                )
+            })
+            .count();
+        assert_eq!(auto_count, 1);
+
+        // Run transient to populate last_solve, stop, then switch circuit to DC-only -> no stale timing.
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        let during = frame(&mut editor, &ctx, vec![]);
+        assert!(during.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("Last transient ")
+                && text.galley.job.text.ends_with(" ms")
+        )));
+
+        editor.stop();
+        editor.circuit =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let switched = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&switched, "Last DC —"));
+        assert!(!switched.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.starts_with("Last transient")
+        )));
+    }
+
+    #[test]
+    fn toolbar_dropdown_menu_and_settings_window_stay_synchronized() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap(),
+            ..Editor::default()
+        };
+
+        // Click the Toolbar Analysis dropdown and select DC Operating Point.
+        click_text(&mut editor, &ctx, "Auto (Transient)");
+        click_text(&mut editor, &ctx, "DC Operating Point");
+        assert_eq!(
+            editor.sampling.analysis,
+            AnalysisPreference::DcOperatingPoint
+        );
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::DcOperatingPoint);
+
+        // Open Simulation settings via Simulation menu and confirm it reflects DC Operating Point
+        // while keeping Auto (Transient) accurate for the RC circuit.
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Settings…");
+        assert!(editor.settings_open);
+        let settings_frame = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&settings_frame, "Simulation settings"));
+        assert!(shows_text(&settings_frame, "Resolved"));
+        assert!(shows_text(&settings_frame, "DC Operating Point"));
+
+        // Switch via the Settings Analysis ComboBox back to Auto (Transient): locate the
+        // "DC Operating Point" text aligned with the Settings "Analysis" row.
+        let analysis_row_y = text_rect(&settings_frame, "Analysis").center().y;
+        let settings_combo = settings_frame
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "DC Operating Point" => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    ((rect.center().y - analysis_row_y).abs() < 8.0).then_some(rect.center())
+                }
+                _ => None,
+            })
+            .expect("settings Analysis dropdown");
+        let _ = frame(
+            &mut editor,
+            &ctx,
+            vec![egui::Event::PointerMoved(settings_combo)],
+        );
+        let _ = frame(
+            &mut editor,
+            &ctx,
+            vec![primary_button(settings_combo, true)],
+        );
+        let _ = frame(
+            &mut editor,
+            &ctx,
+            vec![primary_button(settings_combo, false)],
+        );
+        click_text(&mut editor, &ctx, "Auto (Transient)");
+
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(editor.resolved_analysis(), AnalysisKind::Transient);
+        let synced = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&synced, "Auto (Transient)"));
+        assert!(shows_text(&synced, "Transient"));
+    }
+
+    #[test]
+    fn end_to_end_manual_dc_on_rc_manual_transient_on_divider_and_recovery_work_in_editor() {
+        let ctx = egui::Context::default();
+
+        // 1. Manual DC on reference RC (10 V DC -> 1 kOhm -> 10 uF -> Ground): matches core DC solver
+        //    and displays exact voltage, current, and power in Details plus DC plot.
+        let mut dc_rc =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        dc_rc.components[0].params = ComponentParams::Voltage { volts: 10.0 };
+        let core_dc = solver::solve(&dc_rc).unwrap();
+
+        let mut editor = Editor {
+            circuit: dc_rc.clone(),
+            saved: dc_rc.clone(),
+            sampling: Settings {
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 2e-3,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        assert_eq!(
+            editor.active_run().unwrap().snapshot.analysis,
+            AnalysisKind::DcOperatingPoint
+        );
+        let sample = editor.latest_sample().unwrap();
+        for (desktop, core) in sample.solution.readings.iter().zip(&core_dc.readings) {
+            assert_eq!(desktop.voltage.to_bits(), core.voltage.to_bits());
+            assert_eq!(desktop.current, core.current);
+            assert_eq!(desktop.power(), core.power());
+        }
+        // Capacitor Details shows 10 V, 0 A, 0 W and DC plot window is shown.
+        editor.open_details(2, false);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let cap_out = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&cap_out, "DC operating-point samples"));
+        assert!(shows_text(&cap_out, "10 V"));
+        assert!(shows_text(&cap_out, "0 A"));
+        assert!(shows_text(&cap_out, "DC power"));
+        assert!(shows_text(&cap_out, "0 W"));
+        // Resistor Details shows 0 V, 0 A, 0 W.
+        editor.open_details(1, false);
+        let res_out = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&res_out, "0 V"));
+        assert!(shows_text(&res_out, "0 A"));
+        assert!(shows_text(&res_out, "DC dissipation"));
+        assert!(shows_text(&res_out, "0 W"));
+
+        // 2. Manual Transient on purely resistive divider (Timed & Live): constant readings,
+        //    Transient samples plot, advancing time, and Live source editing blocked.
+        editor.stop();
+        let divider = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let divider_dc = solver::solve(&divider).unwrap();
+        editor.circuit = divider.clone();
+        editor.saved = divider;
+        editor.sampling = Settings {
+            analysis: AnalysisPreference::Transient,
+            mode: simulation::Mode::Timed,
+            timestep: 1e-3,
+            end: 3e-3,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(1, false);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let timed_out = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&timed_out, "Transient samples"));
+        assert!(shows_text(&timed_out, "Transient dissipation"));
+        assert!(shows_text(&timed_out, "5 V"));
+        assert!(shows_text(&timed_out, "0.005 A"));
+        let run = editor.active_run().unwrap();
+        assert_eq!(run.snapshot.history.len(), 3);
+        for entry in &run.snapshot.history {
+            assert!(
+                (entry.solution.readings[4].voltage - divider_dc.readings[4].voltage).abs() < 1e-12
+            );
+        }
+
+        editor.stop();
+        editor.sampling.mode = simulation::Mode::Live;
+        editor.sampling.unlimited = true;
+        editor.run();
+        wait_for_run(&mut editor, |run| {
+            run.snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 2)
+        });
+        assert!(!editor.active_run().unwrap().can_edit_sources());
+        editor.open_details(0, false);
+        let live_details = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&live_details, "Transient power"));
+        assert!(!shows_text(&live_details, "Live source value"));
+
+        // 3. Repeated switching and recovery from Failed manual DC on StepVoltage -> Transient -> DC.
+        editor.stop();
+        let step_rc =
+            persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        editor.circuit = step_rc.clone();
+        editor.saved = step_rc;
+        editor.sampling = Settings {
+            analysis: AnalysisPreference::DcOperatingPoint,
+            mode: simulation::Mode::Timed,
+            timestep: 1e-3,
+            end: 2e-3,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Failed);
+        assert!(!editor.current_diagnostics().is_empty());
+
+        // Recover by switching to Transient and running.
+        assert!(editor.set_analysis_preference(AnalysisPreference::Transient));
+        assert!(editor.design() && editor.current_diagnostics().is_empty());
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        assert_eq!(
+            editor.active_run().unwrap().snapshot.analysis,
+            AnalysisKind::Transient
+        );
+        assert!(editor.latest_sample().unwrap().solution.readings[2].voltage > 1.7);
+
+        // Switch back to DC Operating Point: clears transient plot/readings cleanly.
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        assert!(editor.design() && editor.latest_sample().is_none() && editor.last_solve.is_none());
+        let after_back = frame(&mut editor, &ctx, vec![]);
+        assert!(!shows_text(&after_back, "Transient samples"));
+        assert!(shows_text(&after_back, "Last DC —"));
+    }
+
+    #[test]
+    fn switching_analysis_preserves_serialized_v3_document_resistor_samples_and_history() {
+        let mut circuit =
+            persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        let sampled_ohms: f64 = 1037.256789123456;
+        circuit.components[1].params = ComponentParams::Resistor {
+            ohms: 1000.0,
+            tolerance_percent: Some(5.0),
+            power_watts: Some(0.25),
+            actual_ohms: Some(sampled_ohms),
+        };
+        let encoded_before = persistence::encode(&circuit).unwrap();
+
+        let mut editor = Editor {
+            circuit: circuit.clone(),
+            saved: circuit.clone(),
+            ..Editor::default()
+        };
+        for pref in [
+            AnalysisPreference::DcOperatingPoint,
+            AnalysisPreference::Transient,
+            AnalysisPreference::Auto,
+            AnalysisPreference::Transient,
+        ] {
+            assert!(editor.set_analysis_preference(pref));
+            assert_eq!(editor.circuit, circuit);
+            assert_eq!(editor.saved, editor.circuit);
+            assert!(editor.undo.is_empty());
+            assert!(editor.redo.is_empty());
+            let encoded_after = persistence::encode(&editor.circuit).unwrap();
+            assert_eq!(encoded_after, encoded_before);
+            assert!(!encoded_after.contains("analysis"));
+            let actual = match editor.circuit.components[1].params {
+                ComponentParams::Resistor { actual_ohms, .. } => actual_ohms.unwrap(),
+                _ => panic!("expected resistor"),
+            };
+            assert_eq!(actual.to_bits(), sampled_ohms.to_bits());
         }
     }
 }

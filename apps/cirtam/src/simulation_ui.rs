@@ -1,6 +1,85 @@
-use crate::simulation::{Analysis, Settings, Snapshot};
+use crate::simulation::{Mode, Settings, Snapshot};
+use cirtam_core::analysis::{AnalysisKind, AnalysisPreference};
 use cirtam_core::circuit::{Circuit, Kind};
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Stroke, StrokeKind};
+
+pub const ANALYSIS_OPTIONS: [AnalysisPreference; 3] = [
+    AnalysisPreference::Auto,
+    AnalysisPreference::DcOperatingPoint,
+    AnalysisPreference::Transient,
+];
+
+pub const ACTIVE_RUN_ANALYSIS_BLOCKED_TIP: &str = "Stop the active simulation to change analysis.";
+
+pub fn analysis_kind_label(kind: AnalysisKind) -> &'static str {
+    match kind {
+        AnalysisKind::DcOperatingPoint => "DC Operating Point",
+        AnalysisKind::Transient => "Transient",
+    }
+}
+
+pub fn analysis_preference_label(
+    preference: AnalysisPreference,
+    auto_resolved: AnalysisKind,
+) -> &'static str {
+    match preference {
+        AnalysisPreference::Auto => match auto_resolved {
+            AnalysisKind::DcOperatingPoint => "Auto (DC)",
+            AnalysisKind::Transient => "Auto (Transient)",
+        },
+        AnalysisPreference::DcOperatingPoint => "DC Operating Point",
+        AnalysisPreference::Transient => "Transient",
+    }
+}
+
+pub fn analysis_preference_tooltip(
+    preference: AnalysisPreference,
+    auto_resolved: AnalysisKind,
+) -> &'static str {
+    match preference {
+        AnalysisPreference::Auto => match auto_resolved {
+            AnalysisKind::DcOperatingPoint => {
+                "Automatically selects DC Operating Point for this circuit. Switches to Transient if you add a capacitor or step voltage source."
+            }
+            AnalysisKind::Transient => {
+                "Automatically selects Transient because this circuit contains a capacitor or step voltage source."
+            }
+        },
+        AnalysisPreference::DcOperatingPoint => {
+            "Finds steady-state DC voltages and currents. Ideal capacitors act as open circuits (0 A)."
+        }
+        AnalysisPreference::Transient => {
+            "Simulates how voltages and currents change over time, starting with 0 V across capacitors."
+        }
+    }
+}
+
+fn timestep_description(resolved: AnalysisKind) -> &'static str {
+    match resolved {
+        AnalysisKind::DcOperatingPoint => {
+            "Interval between simulation samples. Does not change DC operating-point values."
+        }
+        AnalysisKind::Transient => {
+            "Numerical integration timestep. Smaller steps improve accuracy at higher computational cost."
+        }
+    }
+}
+
+fn run_mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Timed => "Timed",
+        Mode::Live => "Live",
+    }
+}
+
+fn run_mode_tooltip(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Timed => "Run from 0 s to the configured end time and stop automatically.",
+        Mode::Live => {
+            "Run continuously until stopped. Supports live source edits during DC analysis."
+        }
+    }
+}
 
 fn settings_drag<'a>(value: &'a mut f64, suffix: &str) -> egui::DragValue<'a> {
     let speed = (value.abs() * 0.05).max(1e-6);
@@ -17,24 +96,106 @@ fn settings_drag<'a>(value: &'a mut f64, suffix: &str) -> egui::DragValue<'a> {
         .suffix(suffix)
 }
 
-pub fn settings(ui: &mut egui::Ui, settings: &mut Settings) {
+pub fn settings(
+    ui: &mut egui::Ui,
+    settings: &mut Settings,
+    selected_analysis: &mut AnalysisPreference,
+    auto_resolved: AnalysisKind,
+    resolved: AnalysisKind,
+    can_change_analysis: bool,
+) {
+    let timestep_tip = timestep_description(resolved);
     egui::Grid::new("simulation-settings")
         .num_columns(2)
         .show(ui, |ui| {
-            ui.label("Timestep");
-            ui.add(settings_drag(&mut settings.timestep, " s"));
+            ui.label("Analysis");
+            ui.add_enabled_ui(can_change_analysis, |ui| {
+                let current_label = analysis_preference_label(*selected_analysis, auto_resolved);
+                let combo = egui::ComboBox::from_id_salt("settings-analysis")
+                    .selected_text(current_label)
+                    .show_ui(ui, |ui| {
+                        for preference in ANALYSIS_OPTIONS {
+                            let label = analysis_preference_label(preference, auto_resolved);
+                            let tip = analysis_preference_tooltip(preference, auto_resolved);
+                            ui.selectable_value(selected_analysis, preference, label)
+                                .on_hover_text(tip);
+                        }
+                    });
+                combo
+                    .response
+                    .on_hover_text(analysis_preference_tooltip(
+                        *selected_analysis,
+                        auto_resolved,
+                    ))
+                    .on_disabled_hover_text(ACTIVE_RUN_ANALYSIS_BLOCKED_TIP);
+            });
             ui.end_row();
-            ui.label("Live pacing");
-            ui.checkbox(&mut settings.unlimited, "As fast as possible");
+
+            ui.label("Resolved");
+            let resolved_note = if *selected_analysis == AnalysisPreference::Auto {
+                "Chosen automatically from the components in the current circuit."
+            } else {
+                "Matches your manual analysis selection."
+            };
+            ui.label(analysis_kind_label(resolved))
+                .on_hover_text(resolved_note);
             ui.end_row();
-            ui.label("Target speed");
-            ui.add_enabled(
-                !settings.unlimited,
-                settings_drag(&mut settings.speed, " simulated s per real s"),
-            );
+
+            ui.label("Run mode");
+            let mode_combo = egui::ComboBox::from_id_salt("settings-run-mode")
+                .selected_text(run_mode_label(settings.mode))
+                .show_ui(ui, |ui| {
+                    for mode in [Mode::Timed, Mode::Live] {
+                        ui.selectable_value(&mut settings.mode, mode, run_mode_label(mode))
+                            .on_hover_text(run_mode_tooltip(mode));
+                    }
+                });
+            mode_combo
+                .response
+                .on_hover_text(run_mode_tooltip(settings.mode));
             ui.end_row();
+
+            ui.label("Timestep").on_hover_text(timestep_tip);
+            ui.add(settings_drag(&mut settings.timestep, " s"))
+                .on_hover_text(timestep_tip);
+            ui.end_row();
+
+            match settings.mode {
+                Mode::Timed => {
+                    ui.label("End time");
+                    ui.add(settings_drag(&mut settings.end, " s"))
+                        .on_hover_text("Stop the timed run at this simulated time.");
+                    ui.end_row();
+
+                    ui.label("Save results from");
+                    ui.add(settings_drag(&mut settings.save_from, " s"))
+                        .on_hover_text(
+                            "Begin saving results at this time. Simulation still starts at 0 s.",
+                        );
+                    ui.end_row();
+                }
+                Mode::Live => {
+                    ui.label("Live pacing");
+                    ui.checkbox(&mut settings.unlimited, "As fast as possible");
+                    ui.end_row();
+
+                    ui.label("Target speed");
+                    ui.add_enabled(
+                        !settings.unlimited,
+                        settings_drag(&mut settings.speed, " simulated s per real s"),
+                    )
+                    .on_disabled_hover_text(
+                        "Uncheck 'As fast as possible' to pace live simulation speed.",
+                    );
+                    ui.end_row();
+                }
+            }
         });
-    ui.label("Timed runs may shorten the final step to reach the end time.");
+    ui.add_space(4.0);
+    ui.label(egui::RichText::new(timestep_tip).weak());
+    if settings.mode == Mode::Timed {
+        ui.label("Timed runs may shorten the final step to reach the end time.");
+    }
 }
 
 fn step_points(samples: impl Iterator<Item = Pos2>) -> Vec<Pos2> {
@@ -107,15 +268,15 @@ fn component_has_current(kind: Kind) -> bool {
     kind != Kind::Ground
 }
 
-fn default_priority(kind: Kind, analysis: Analysis) -> u8 {
+fn default_priority(kind: Kind, analysis: AnalysisKind) -> u8 {
     match analysis {
-        Analysis::Transient => match kind {
+        AnalysisKind::Transient => match kind {
             Kind::Capacitor => 0,
             Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 1,
             Kind::StepVoltage | Kind::Voltage | Kind::Current => 2,
             Kind::Ground => 3,
         },
-        Analysis::Dc => match kind {
+        AnalysisKind::DcOperatingPoint => match kind {
             Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 0,
             Kind::Voltage | Kind::Current | Kind::StepVoltage | Kind::Capacitor => 1,
             Kind::Ground => 2,
@@ -140,7 +301,7 @@ fn trace_values(snapshot: &Snapshot, component: usize, current: bool) -> Vec<(f6
 }
 
 fn trace_points(
-    analysis: Analysis,
+    analysis: AnalysisKind,
     values: &[(f64, f64)],
     start: f64,
     end: f64,
@@ -155,8 +316,8 @@ fn trace_points(
         )
     });
     match analysis {
-        Analysis::Dc => step_points(samples),
-        Analysis::Transient => samples.collect(),
+        AnalysisKind::DcOperatingPoint => step_points(samples),
+        AnalysisKind::Transient => samples.collect(),
     }
 }
 
@@ -207,7 +368,7 @@ pub struct TraceSelection {
 }
 
 impl TraceSelection {
-    pub fn for_circuit(circuit: &Circuit, analysis: Analysis) -> Self {
+    pub fn for_circuit(circuit: &Circuit, analysis: AnalysisKind) -> Self {
         let component = circuit
             .components
             .iter()
@@ -244,8 +405,8 @@ impl TraceSelection {
             }
         };
         let title = match snapshot.analysis {
-            Analysis::Dc => "DC operating-point samples",
-            Analysis::Transient => "Transient samples",
+            AnalysisKind::DcOperatingPoint => "DC operating-point samples",
+            AnalysisKind::Transient => "Transient samples",
         };
         egui::Window::new(title)
             .id(egui::Id::new("trace-samples"))
@@ -373,27 +534,128 @@ mod tests {
     #[test]
     fn settings_preserve_small_timestep_and_speed_values() {
         for (timestep, speed) in [(1e-6, 0.005), (1e-3, 0.01), (0.1, 1.0), (1e-13, 1e-13)] {
-            let ctx = egui::Context::default();
-            let mut sampling = Settings {
-                timestep,
-                speed,
-                ..Settings::default()
-            };
-            let output = ctx.run(egui::RawInput::default(), |ctx| {
-                egui::CentralPanel::default().show(ctx, |ui| settings(ui, &mut sampling));
-            });
-            for (value, suffix) in [(timestep, " s"), (speed, " simulated s per real s")] {
-                assert!(
-                    output.shapes.iter().any(|shape| {
-                        matches!(&shape.shape, egui::Shape::Text(text)
-                        if text.galley.job.text.strip_suffix(suffix)
-                            .and_then(|number| number.parse::<f64>().ok()) == Some(value))
-                    }),
-                    "missing {value}{suffix}"
-                );
+            for mode in [Mode::Timed, Mode::Live] {
+                let ctx = egui::Context::default();
+                let mut sampling = Settings {
+                    mode,
+                    timestep,
+                    speed,
+                    ..Settings::default()
+                };
+                let mut selected = sampling.analysis;
+                let output = ctx.run(egui::RawInput::default(), |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        settings(
+                            ui,
+                            &mut sampling,
+                            &mut selected,
+                            AnalysisKind::DcOperatingPoint,
+                            AnalysisKind::DcOperatingPoint,
+                            true,
+                        )
+                    });
+                });
+                let expected: Vec<(f64, &str)> = match mode {
+                    Mode::Timed => vec![(timestep, " s")],
+                    Mode::Live => vec![(timestep, " s"), (speed, " simulated s per real s")],
+                };
+                for (value, suffix) in expected {
+                    assert!(
+                        output.shapes.iter().any(|shape| {
+                            matches!(&shape.shape, egui::Shape::Text(text)
+                            if text.galley.job.text.strip_suffix(suffix)
+                                .and_then(|number| number.parse::<f64>().ok()) == Some(value))
+                        }),
+                        "missing {value}{suffix}"
+                    );
+                }
+                assert_eq!((sampling.timestep, sampling.speed), (timestep, speed));
             }
-            assert_eq!((sampling.timestep, sampling.speed), (timestep, speed));
         }
+    }
+
+    #[test]
+    fn settings_show_mode_relevant_controls_preserve_values_and_adapt_timestep_description() {
+        let has_text = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text.contains(needle)
+                )
+            })
+        };
+
+        let ctx = egui::Context::default();
+        let mut sampling = Settings {
+            mode: Mode::Timed,
+            timestep: 2e-3,
+            end: 0.5,
+            save_from: 0.1,
+            speed: 0.25,
+            unlimited: false,
+            analysis: AnalysisPreference::Auto,
+        };
+        let mut selected = sampling.analysis;
+
+        // Timed + DC shows Timed controls, hides Live controls, and uses DC timestep text.
+        let timed_dc = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected,
+                    AnalysisKind::DcOperatingPoint,
+                    AnalysisKind::DcOperatingPoint,
+                    true,
+                )
+            });
+        });
+        assert!(has_text(&timed_dc, "Auto (DC)"));
+        assert!(has_text(&timed_dc, "DC Operating Point"));
+        assert!(has_text(&timed_dc, "End time"));
+        assert!(has_text(&timed_dc, "Save results from"));
+        assert!(!has_text(&timed_dc, "Live pacing"));
+        assert!(!has_text(&timed_dc, "Target speed"));
+        assert!(has_text(&timed_dc, "Interval between simulation samples"));
+
+        // Switch to Live + Transient: Live controls appear, Timed controls hide, Timed values stay intact.
+        sampling.mode = Mode::Live;
+        let live_transient = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected,
+                    AnalysisKind::Transient,
+                    AnalysisKind::Transient,
+                    true,
+                )
+            });
+        });
+        assert!(has_text(&live_transient, "Auto (Transient)"));
+        assert!(has_text(&live_transient, "Transient"));
+        assert!(has_text(&live_transient, "Live pacing"));
+        assert!(has_text(&live_transient, "Target speed"));
+        assert!(!has_text(&live_transient, "End time"));
+        assert!(!has_text(&live_transient, "Save results from"));
+        assert!(has_text(&live_transient, "Numerical integration timestep"));
+        assert_eq!((sampling.end, sampling.save_from), (0.5, 0.1));
+
+        // Switch back to Timed: Live values stay preserved.
+        sampling.mode = Mode::Timed;
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected,
+                    AnalysisKind::Transient,
+                    AnalysisKind::Transient,
+                    true,
+                )
+            });
+        });
+        assert_eq!((sampling.speed, sampling.unlimited), (0.25, false));
     }
 
     #[test]
@@ -410,8 +672,16 @@ mod tests {
     fn transient_plot_uses_direct_segments_while_dc_steps() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(100.0, 100.0));
         let values = [(1.0, 0.0), (2.0, 10.0), (3.0, 0.0)];
-        let transient = trace_points(Analysis::Transient, &values, 1.0, 3.0, 0.0, 10.0, rect);
-        let dc = trace_points(Analysis::Dc, &values, 1.0, 3.0, 0.0, 10.0, rect);
+        let transient = trace_points(AnalysisKind::Transient, &values, 1.0, 3.0, 0.0, 10.0, rect);
+        let dc = trace_points(
+            AnalysisKind::DcOperatingPoint,
+            &values,
+            1.0,
+            3.0,
+            0.0,
+            10.0,
+            rect,
+        );
         assert_eq!(
             transient,
             [pos2(0.0, 100.0), pos2(50.0, 0.0), pos2(100.0, 100.0)]
@@ -466,7 +736,8 @@ mod tests {
             save_from,
             ..simulation::Settings::default()
         };
-        let mut run = Run::start(circuit, &settings).unwrap();
+        let analysis = settings.analysis.resolve(&circuit);
+        let mut run = Run::start(circuit, analysis, &settings).unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             run.poll();
@@ -494,7 +765,7 @@ mod tests {
             ),
         ] {
             let snapshot = completed_rc_snapshot(save_from);
-            assert_eq!(snapshot.analysis, Analysis::Transient);
+            assert_eq!(snapshot.analysis, AnalysisKind::Transient);
             assert_eq!(
                 snapshot
                     .history
@@ -536,11 +807,19 @@ mod tests {
     #[test]
     fn trace_points_handle_single_constant_negative_and_extreme_values() {
         let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(100.0, 50.0));
-        let single = trace_points(Analysis::Transient, &[(1.0, 5.0)], 1.0, 1.0, 5.0, 5.0, rect);
+        let single = trace_points(
+            AnalysisKind::Transient,
+            &[(1.0, 5.0)],
+            1.0,
+            1.0,
+            5.0,
+            5.0,
+            rect,
+        );
         assert_eq!(single, [pos2(50.0, 25.0)]);
 
         let constant = trace_points(
-            Analysis::Transient,
+            AnalysisKind::Transient,
             &[(1.0, 5.0), (2.0, 5.0), (3.0, 5.0)],
             1.0,
             3.0,
@@ -551,7 +830,7 @@ mod tests {
         assert!(constant.iter().all(|point| point.y == 25.0));
 
         let negative = trace_points(
-            Analysis::Transient,
+            AnalysisKind::Transient,
             &[(1.0, -2.0), (2.0, -1.0)],
             1.0,
             2.0,
@@ -562,7 +841,7 @@ mod tests {
         assert_eq!(negative, [pos2(0.0, 50.0), pos2(100.0, 0.0)]);
 
         let extreme = trace_points(
-            Analysis::Transient,
+            AnalysisKind::Transient,
             &[(1.0, f64::MAX), (2.0, -f64::MAX)],
             1.0,
             2.0,
@@ -588,7 +867,8 @@ mod tests {
             save_from,
             ..simulation::Settings::default()
         };
-        let mut run = Run::start(circuit.clone(), &settings).unwrap();
+        let analysis = settings.analysis.resolve(&circuit);
+        let mut run = Run::start(circuit.clone(), analysis, &settings).unwrap();
         let deadline = Instant::now() + Duration::from_secs(4);
         loop {
             run.poll();
@@ -605,7 +885,7 @@ mod tests {
     fn default_trace_selection_prefers_relevant_component_and_flags_ground() {
         let rc = cirtam_core::persistence::decode(include_str!("../../../examples/rc-charge.crtm"))
             .unwrap();
-        let selection = TraceSelection::for_circuit(&rc, Analysis::Transient);
+        let selection = TraceSelection::for_circuit(&rc, AnalysisKind::Transient);
         assert_eq!(selection.component, 2);
         assert!(!selection.current);
 
@@ -628,7 +908,8 @@ mod tests {
         };
         dc_with_leading_ground.connections.terminals = vec![vec![0], vec![1, 2], vec![3, 4]];
         assert_eq!(
-            TraceSelection::for_circuit(&dc_with_leading_ground, Analysis::Dc).component,
+            TraceSelection::for_circuit(&dc_with_leading_ground, AnalysisKind::DcOperatingPoint)
+                .component,
             2
         );
 
@@ -641,7 +922,7 @@ mod tests {
         };
         ground_only.connections.terminals = vec![vec![0]];
         assert_eq!(
-            TraceSelection::for_circuit(&ground_only, Analysis::Dc).component,
+            TraceSelection::for_circuit(&ground_only, AnalysisKind::DcOperatingPoint).component,
             0
         );
 

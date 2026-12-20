@@ -51,7 +51,7 @@ fn respond(request: &Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools": [{
             "name": TOOL,
-            "description": "Inspect electrical nets, diagnostics, and DC readings in one saved Cirtam circuit.",
+            "description": "Inspect electrical nets, diagnostics, and DC operating-point readings (voltage, current, and signed power) in one saved Cirtam circuit. DC operating-point analysis only; transient analysis is not supported in cirtam-inspect.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "Local .crtm file path"}},
@@ -69,7 +69,11 @@ fn respond(request: &Value) -> Option<Value> {
                 .as_str()
                 .filter(|_| args.as_object().is_some_and(|args| args.len() == 1))
             else {
-                return Some(error(id, -32602, "Expected a single path string."));
+                return Some(error(
+                    id,
+                    -32602,
+                    "Expected a single path string. cirtam-inspect supports DC operating-point analysis only.",
+                ));
             };
             match super::inspect(Path::new(path)) {
                 Ok(report) => json!({

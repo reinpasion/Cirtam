@@ -6,14 +6,14 @@ This roadmap is a direction for incremental work, not a promise that every item 
 
 ## Versioning
 
-- **Shipped sequence (`0.0.1`–`0.0.19`):** Small incremental releases incrementing the patch number by one.
+- **Shipped sequence (`0.0.1`–`0.0.20`):** Small incremental releases incrementing the patch number by one.
 - **Candidate `0.1.0` (Linear Circuits Desktop):** Complete introductory linear DC, transient, and AC desktop simulator.
 - **Post-`0.1.0` tracks (`0.2.0`+ toward `1.0.0`):** Independent capability tracks (Nonlinear Electronics, Digital Logic, Power & Magnetics), keeping small `0.x.y` incremental releases along each track.
 - **Future version numbers live here only:** Outside this file, reference upcoming milestones by name rather than by speculative version numbers. Assign the next `0.x.y` number only when a milestone becomes the **Next release**.
 - **File formats vs. app versions:** Keep `.crtm` format versions (`v1`, `v2`, `v3`) decoupled from app version numbers (`0.0.x`, `0.1.0`, `1.0.0`).
 - **Release readiness:** Keep Cargo package versions, the user-facing version, and [version history](version.md) aligned. Keep unfinished features out of releases until behavior is defined, reviewed, checked, and saved-file compatibility is verified.
 
-## Shipped (`0.0.1`–`0.0.19`)
+## Shipped (`0.0.1`–`0.0.20`)
 
 Cirtam currently provides a native desktop editor, `.crtm` v3 persistence with mandatory explicit connections and typed component parameters, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
 
@@ -21,13 +21,17 @@ Cirtam currently provides a native desktop editor, `.crtm` v3 persistence with m
 
 Version 0.0.19 replaces legacy connectivity inference and flat component fields with explicit node IDs and typed parameters. Only `.crtm` v3 is supported. See the [format specification](../spec/save-formats.md).
 
+## Completed — analysis selection and capacitor DC support
+
+Version 0.0.20 adds explicit DC Operating Point and Transient selection alongside the default Auto policy. Both analyses support Timed and Live runs. Desktop DC and the DC-only inspector treat [capacitors](../spec/capacitor.md) as open circuits and reject step sources. Transient still starts capacitors at 0 V.
+
 ## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
 
 Each milestone below should ship as small, reviewable releases. Assign version numbers as each becomes next.
 
 ### 3. Explicit analysis mode and transient initialization
-- **Explicit DC vs. Transient mode + capacitor DC parity:** Replace component-driven auto-routing with explicit analysis selection (`DC operating point` vs. `Transient`), and implement capacitor DC open-circuit solving per [spec/capacitor.md](../spec/capacitor.md) including `cirtam-inspect` parity.
-- **Explicit transient initialization:** Support `"Start at zero"` vs. `"Start from DC operating point"`. Specify that during `t = 0⁻` DC-op initialization, an instantaneous `StepVoltage` evaluates to `V_initial` (not `V_final`), so a `0 → 10 V` step starts with `0 V` across the capacitor and charges rather than starting pre-charged.
+- **Completed in 0.0.20** — analysis selection and capacitor DC parity.
+- **Next release — explicit transient initialization.** Offer “Start at zero” and “Start from DC operating point”. For the pre-switch operating point at `t = 0⁻`, use `V_initial` for an instantaneous `StepVoltage`. This lets the reference RC circuit start at 0 V and charge when the source steps to 10 V.
 
 ### 4. Inductors, RL, Trapezoidal/Gear 2, and RLC damping
 - **Inductor model & DC behavior:** Ideal inductor spec, persistence, DC short-circuit behavior (joining ideal-branch loop checks), current-source/inductor cutset diagnostics, and capacitor/voltage-source `0 s` step-impulse warnings.

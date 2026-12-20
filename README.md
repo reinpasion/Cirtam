@@ -4,9 +4,15 @@ Cirtam is a circuit simulator built to expand gradually from fundamental circuit
 
 Circuit files use the explicit topology and typed component parameters of [`.crtm` v3](spec/save-formats.md). Versions 1 and 2 are no longer supported.
 
+## Choosing an analysis
+
+Use the toolbar, Simulation menu, or Simulation settings. **Auto** selects **Transient** for circuits with a capacitor or step voltage source and **DC Operating Point** otherwise. Choose either analysis manually to override Auto. **Timed** and **Live** control how the run proceeds with either analysis.
+
+Try [RC charging](examples/rc-charge.crtm) in Auto to see the capacitor charge. For a DC comparison, replace the step source with a constant 10 V supply and select **DC Operating Point**. The charged capacitor reads 10 V, 0 A and 0 W. Selecting **Transient** with that same supply starts the capacitor at 0 V again.
+
 ## Limitations
 
-- Timed and Live runs select transient analysis when the circuit contains a capacitor or step voltage source. DC-only requests, including `cirtam-inspect`, direct users with those circuits to the desktop app.
+- DC treats capacitors as open circuits. A node left without a determined voltage triggers a floating-node diagnostic. Step voltage sources require transient analysis.
 - Solving is limited to 512 components and 2,048 wire segments.
 - Transient runs start with 0 V across each capacitor and publish their first reading after the first integration step. The default timestep is 1 ms. The **Transient samples** plot supports hover inspection of retained readings. [Saved RC reference circuit](examples/rc-charge.crtm)
 - Timed history thins to at most 4,096 samples. **Save results from** controls retention while the solver integrates every step from time zero. Live history keeps the latest 1,024 samples.
@@ -32,6 +38,7 @@ cargo test --locked
 cargo run --locked -p cirtam-core --bin cirtam-inspect -- examples/divider.crtm
 ```
 
+The CLI and local MCP server (`cirtam-inspect --mcp`) support DC operating points only. Both return `"analysis": "dc_operating_point"` and signed `power_watts` for each reading. See the [report conventions](docs/architecture.md#dc-inspection).
 
 ## Project folder explanation
 
@@ -51,6 +58,6 @@ cargo run --locked -p cirtam-core --bin cirtam-inspect -- examples/divider.crtm
 
 ## Version
 
-**0.0.19**
+**0.0.20**
 
 See the [version history](docs/version.md) for previous updates.

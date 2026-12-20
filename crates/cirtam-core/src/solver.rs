@@ -10,6 +10,18 @@ pub struct Reading {
     pub resistor_power: Option<f64>,
 }
 
+impl Reading {
+    /// Signed electrical power in watts (`voltage * current`), positive when
+    /// absorbed and negative when delivered. Returns `None` when current is
+    /// undefined (Ground). Normalizes IEEE-754 `-0.0` to `0.0`.
+    pub fn power(self) -> Option<f64> {
+        let power = self
+            .resistor_power
+            .or_else(|| self.current.map(|current| self.voltage * current))?;
+        Some(if power == 0.0 { 0.0 } else { power })
+    }
+}
+
 #[derive(Debug)]
 pub struct Solution {
     pub readings: Vec<Reading>,
@@ -65,30 +77,24 @@ impl Sets {
     }
 }
 
-pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
-    let (index, kind) = circuit
+fn unsupported_dc_diagnostics(circuit: &Circuit) -> Vec<Diagnostic> {
+    circuit
         .components
         .iter()
         .enumerate()
-        .find_map(|(index, part)| {
-            let kind = part.kind();
-            matches!(kind, Kind::Capacitor | Kind::StepVoltage).then_some((index, kind))
-        })?;
-    let message = match kind {
-        Kind::Capacitor => {
-            "Capacitors require transient analysis and cannot be solved in DC-only mode. \
-             Run this circuit in Timed mode in the desktop app."
-        }
-        Kind::StepVoltage => {
-            "Step voltage sources require transient analysis and cannot be solved in DC-only mode. \
-             Run this circuit in Timed mode in the desktop app."
-        }
-        _ => unreachable!("only unsupported component kinds reach this match"),
-    };
-    Some(Diagnostic::serious(
-        Some(Location::Component(index)),
-        message,
-    ))
+        .filter(|(_, part)| part.kind() == Kind::StepVoltage)
+        .map(|(index, _)| {
+            Diagnostic::serious(
+                Some(Location::Component(index)),
+                "Step voltage sources are time-varying and cannot be solved in DC operating-point analysis. \
+                 Select Auto or Transient analysis in the desktop app, or replace the source with a DC voltage source.",
+            )
+        })
+        .collect()
+}
+
+pub fn unsupported_component(circuit: &Circuit) -> Option<Diagnostic> {
+    unsupported_dc_diagnostics(circuit).into_iter().next()
 }
 
 fn collect_value_diagnostics(circuit: &Circuit) -> Vec<Diagnostic> {
@@ -105,8 +111,14 @@ fn collect_value_diagnostics(circuit: &Circuit) -> Vec<Diagnostic> {
         .collect()
 }
 
+/// Solves the steady-state DC operating point of `circuit`.
+///
+/// Ideal capacitors behave as open circuits (`0 A`, `0 W`). `StepVoltage`
+/// sources are rejected explicitly rather than substituting their initial or
+/// final voltage.
 pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
-    if let Some(diagnostic) = unsupported_component(circuit) {
+    let unsupported = unsupported_dc_diagnostics(circuit);
+    if !unsupported.is_empty() {
         circuit
             .validate_geometry()
             .map_err(|error| vec![Diagnostic::serious(None, error)])?;
@@ -114,7 +126,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         if !diagnostics.is_empty() {
             return Err(diagnostics);
         }
-        return Err(vec![diagnostic]);
+        return Err(unsupported);
     }
     solve_linear(circuit, None)
 }
@@ -287,26 +299,29 @@ pub(crate) fn solve_linear(
                 stamp_conductance(&mut matrix, size, a, b, 1.0 / resistance, 0.0);
             }
             ComponentParams::Capacitor { .. } => {
-                let step = transient.expect("capacitors require transient analysis");
-                let terms = match step
-                    .state
-                    .backward_euler_capacitor(circuit, step.config, index)
-                {
-                    Ok(terms) => terms,
-                    Err(error) => {
-                        diagnostics.push(error);
-                        return Err(diagnostics);
-                    }
-                };
-                capacitor_terms.push(terms);
-                stamp_conductance(
-                    &mut matrix,
-                    size,
-                    a,
-                    b,
-                    terms.conductance_siemens,
-                    terms.history_current_amps,
-                );
+                // In DC operating point, an ideal capacitor is an open circuit and stamps nothing.
+                if let Some(step) = transient {
+                    let terms =
+                        match step
+                            .state
+                            .backward_euler_capacitor(circuit, step.config, index)
+                        {
+                            Ok(terms) => terms,
+                            Err(error) => {
+                                diagnostics.push(error);
+                                return Err(diagnostics);
+                            }
+                        };
+                    capacitor_terms.push(terms);
+                    stamp_conductance(
+                        &mut matrix,
+                        size,
+                        a,
+                        b,
+                        terms.conductance_siemens,
+                        terms.history_current_amps,
+                    );
+                }
             }
             ComponentParams::Current { amperes } => {
                 for (node, sign) in [(a, -1.0), (b, 1.0)] {
@@ -370,12 +385,13 @@ pub(crate) fn solve_linear(
             ComponentParams::Voltmeter {} => (Some(0.0), None, None),
             ComponentParams::Ground {} => (None, None, None),
             ComponentParams::Capacitor { .. } => {
-                let terms = capacitor_terms.next().expect("one companion per capacitor");
-                (
-                    Some(terms.conductance_siemens * voltage + terms.history_current_amps),
-                    None,
-                    None,
-                )
+                let current = if transient.is_some() {
+                    let terms = capacitor_terms.next().expect("one companion per capacitor");
+                    terms.conductance_siemens * voltage + terms.history_current_amps
+                } else {
+                    0.0
+                };
+                (Some(current), None, None)
             }
             ComponentParams::Voltage { .. }
             | ComponentParams::Ammeter {}
@@ -407,11 +423,21 @@ pub(crate) fn solve_linear(
                 ));
             }
         }
-        readings.push(Reading {
-            voltage,
-            current,
-            resistor_power,
-        });
+        let normalize_zero = |value: f64| if value == 0.0 { 0.0 } else { value };
+        let reading = Reading {
+            voltage: normalize_zero(voltage),
+            current: current.map(normalize_zero),
+            resistor_power: resistor_power.map(normalize_zero),
+        };
+        // Non-resistor V * I can overflow f64 even when V and I are finite; surface a
+        // component diagnostic so consumers can distinguish overflow from undefined power (Ground).
+        if reading.power().is_some_and(|power| !power.is_finite()) {
+            diagnostics.push(Diagnostic::serious(
+                Some(Location::Component(index)),
+                "Calculated power exceeds the numeric range.",
+            ));
+        }
+        readings.push(reading);
     }
     Ok(Solution {
         readings,

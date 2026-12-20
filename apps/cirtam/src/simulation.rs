@@ -1,4 +1,5 @@
 use cirtam_core::{
+    analysis::{AnalysisKind, AnalysisPreference},
     circuit::{Circuit, Kind},
     diagnostics::Diagnostic,
     solver::{self, Solution},
@@ -27,20 +28,8 @@ pub enum Mode {
     Live,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Analysis {
-    Dc,
-    Transient,
-}
-
-fn transient_circuit(circuit: &Circuit) -> bool {
-    circuit
-        .components
-        .iter()
-        .any(|part| matches!(part.kind(), Kind::Capacitor | Kind::StepVoltage))
-}
-
 pub struct Settings {
+    pub analysis: AnalysisPreference,
     pub mode: Mode,
     pub timestep: f64,
     pub end: f64,
@@ -52,6 +41,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            analysis: AnalysisPreference::Auto,
             mode: Mode::Timed,
             timestep: 1e-3,
             end: 1.0,
@@ -166,7 +156,7 @@ pub struct TraceSample {
 
 #[derive(Clone)]
 pub struct Snapshot {
-    pub analysis: Analysis,
+    pub analysis: AnalysisKind,
     pub state: State,
     pub latest: Option<Sample>,
     pub history: VecDeque<TraceSample>,
@@ -180,7 +170,7 @@ pub struct Snapshot {
 impl Default for Snapshot {
     fn default() -> Self {
         Self {
-            analysis: Analysis::Dc,
+            analysis: AnalysisKind::DcOperatingPoint,
             state: State::Running,
             latest: None,
             history: VecDeque::new(),
@@ -273,13 +263,12 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn start(circuit: Circuit, settings: &Settings) -> Result<Self, String> {
+    pub fn start(
+        circuit: Circuit,
+        analysis: AnalysisKind,
+        settings: &Settings,
+    ) -> Result<Self, String> {
         let schedule = Schedule::new(settings)?;
-        let analysis = if transient_circuit(&circuit) {
-            Analysis::Transient
-        } else {
-            Analysis::Dc
-        };
         let component_kinds = circuit.components.iter().map(|part| part.kind()).collect();
         let (commands, rx) = mpsc::channel();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
@@ -349,12 +338,12 @@ impl Run {
 
     pub fn can_edit_sources(&self) -> bool {
         self.mode == Mode::Live
-            && self.snapshot.analysis == Analysis::Dc
+            && self.snapshot.analysis == AnalysisKind::DcOperatingPoint
             && matches!(self.snapshot.state, State::Running | State::Paused)
     }
 
     pub fn queue_source(&self, index: usize, value: f64) -> Result<(), String> {
-        if self.snapshot.analysis == Analysis::Transient {
+        if self.snapshot.analysis == AnalysisKind::Transient {
             return Err("Live source edits are not supported during transient runs.".into());
         }
         if !self.can_edit_sources() {
@@ -394,7 +383,7 @@ impl Pace {
 
 #[derive(Clone)]
 struct SnapshotUpdate {
-    analysis: Analysis,
+    analysis: AnalysisKind,
     state: State,
     latest: Option<Sample>,
     diagnostics: Arc<Vec<Diagnostic>>,
@@ -574,7 +563,7 @@ enum Runner {
 
 fn worker(
     circuit: Circuit,
-    analysis: Analysis,
+    analysis: AnalysisKind,
     schedule: Schedule,
     commands: Receiver<Command>,
     mailbox: Arc<Mutex<Mailbox>>,
@@ -586,18 +575,18 @@ fn worker(
         },
         // Transient runs publish after the first integration step, not at t = 0.
         next: match analysis {
-            Analysis::Dc => 0,
-            Analysis::Transient => 1,
+            AnalysisKind::DcOperatingPoint => 0,
+            AnalysisKind::Transient => 1,
         },
         pace: None,
         edits: HashMap::new(),
     };
     let mut runner = match analysis {
-        Analysis::Dc => Runner::Dc {
+        AnalysisKind::DcOperatingPoint => Runner::Dc {
             circuit,
             cached: None,
         },
-        Analysis::Transient => {
+        AnalysisKind::Transient => {
             let state = TransientState::initial(&circuit);
             Runner::Transient {
                 circuit: Arc::new(circuit),
@@ -770,6 +759,11 @@ mod tests {
     use cirtam_core::circuit::ComponentParams;
     use cirtam_core::persistence;
 
+    fn start_run(circuit: Circuit, settings: &Settings) -> Result<Run, String> {
+        let analysis = settings.analysis.resolve(&circuit);
+        Run::start(circuit, analysis, settings)
+    }
+
     fn divider() -> Circuit {
         persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap()
     }
@@ -802,7 +796,7 @@ mod tests {
         };
         let schedule = Schedule::new(&settings).unwrap();
         assert_eq!(schedule.time(0), 0.0);
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
         let latest = run.snapshot.latest.as_ref().unwrap();
         assert_eq!((latest.step, latest.time), (4, 1.0));
@@ -818,7 +812,7 @@ mod tests {
             assert!((sample.time - expected).abs() < 1e-12);
             assert!(Arc::ptr_eq(&sample.solution, &latest.solution));
         }
-        assert_eq!(run.snapshot.analysis, Analysis::Dc);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::DcOperatingPoint);
         assert!(!run.can_edit_sources());
         assert_eq!(
             run.queue_source(0, 12.0).unwrap_err(),
@@ -920,7 +914,7 @@ mod tests {
             ..Settings::default()
         };
         let design = divider();
-        let mut run = Run::start(design.clone(), &settings).unwrap();
+        let mut run = start_run(design.clone(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 0);
         assert!(run.can_edit_sources());
@@ -962,7 +956,7 @@ mod tests {
 
         let old_mailbox = Arc::clone(&run.mailbox);
         drop(run);
-        let mut fresh = Run::start(design, &settings).unwrap();
+        let mut fresh = start_run(design, &settings).unwrap();
         await_snapshot(&mut fresh, |snapshot| snapshot.latest.is_some());
         let restarted = fresh.snapshot.latest.as_ref().unwrap();
         assert_eq!(
@@ -987,7 +981,7 @@ mod tests {
             timestep: 60.0,
             ..Settings::default()
         };
-        let mut run = Run::start(circuit, &settings).unwrap();
+        let mut run = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         run.pause();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
@@ -1012,7 +1006,7 @@ mod tests {
             speed: 0.0,
             ..Settings::default()
         };
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .history
@@ -1038,7 +1032,7 @@ mod tests {
             timestep: 60.0,
             ..Settings::default()
         };
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         run.pause();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
@@ -1071,7 +1065,7 @@ mod tests {
             speed: 0.005, // 200 ms wall time per integration step.
             ..Settings::default()
         };
-        let mut run = Run::start(rc_reference(), &settings).unwrap();
+        let mut run = start_run(rc_reference(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         run.pause();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
@@ -1116,7 +1110,7 @@ mod tests {
             speed: 0.01,
             ..Settings::default()
         };
-        let mut run = Run::start(circuit.clone(), &settings).unwrap();
+        let mut run = start_run(circuit.clone(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .latest
@@ -1128,7 +1122,7 @@ mod tests {
         drop(run);
         wait_until(|| Arc::strong_count(&old_mailbox) == 1);
 
-        let mut fresh = Run::start(circuit, &settings).unwrap();
+        let mut fresh = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut fresh, |snapshot| snapshot.latest.is_some());
         let first = fresh.snapshot.history.front().unwrap();
         assert_eq!((first.step, first.time), (1, 1e-3));
@@ -1146,7 +1140,7 @@ mod tests {
             unlimited: true,
             ..Settings::default()
         };
-        let mut run = Run::start(circuit, &settings).unwrap();
+        let mut run = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .latest
@@ -1190,8 +1184,8 @@ mod tests {
                 mode,
                 ..Settings::default()
             };
-            let mut run = Run::start(circuit.clone(), &settings).unwrap();
-            assert_eq!(run.snapshot.analysis, Analysis::Transient);
+            let mut run = start_run(circuit.clone(), &settings).unwrap();
+            assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
             assert!(!run.can_edit_sources());
             assert_eq!(
                 run.queue_source(0, 5.0).unwrap_err(),
@@ -1213,10 +1207,10 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut run = Run::start(rc_reference(), &settings).unwrap();
+        let mut run = start_run(rc_reference(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
-        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
         let samples: Vec<_> = run.snapshot.history.iter().collect();
         assert_eq!(
             samples
@@ -1262,10 +1256,10 @@ mod tests {
                 ..Settings::default()
             };
             let mut state = TransientState::initial(&circuit);
-            let mut run = Run::start(circuit.clone(), &settings).unwrap();
+            let mut run = start_run(circuit.clone(), &settings).unwrap();
             await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
-            assert_eq!(run.snapshot.analysis, Analysis::Transient);
+            assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
             assert_eq!(run.snapshot.history.len(), steps);
             let config = TransientConfig::new(timestep).unwrap();
             let mut previous_time = 0.0;
@@ -1313,14 +1307,14 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut all_run = Run::start(rc_reference(), &all).unwrap();
+        let mut all_run = start_run(rc_reference(), &all).unwrap();
         await_snapshot(&mut all_run, |snapshot| snapshot.state == State::Completed);
         let full_readings = &all_run.snapshot.latest.as_ref().unwrap().solution.readings;
         let expected_samples = [(1, 1e-3), (2, 2e-3), (3, 2.5e-3)];
 
         for (save_from, skipped) in [(1.5e-3, 1), (all.end, 2)] {
             let later = Settings { save_from, ..all };
-            let mut run = Run::start(rc_reference(), &later).unwrap();
+            let mut run = start_run(rc_reference(), &later).unwrap();
             await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
             assert_eq!(
@@ -1351,10 +1345,10 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut run = Run::start(rc_reference(), &settings).unwrap();
+        let mut run = start_run(rc_reference(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
-        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
         assert!(run.snapshot.latest.is_none());
         assert!(run.snapshot.history.is_empty());
         assert_eq!(run.snapshot.retained_count, 0);
@@ -1372,10 +1366,10 @@ mod tests {
             save_from: 2e-3,
             ..Settings::default()
         };
-        let mut run = Run::start(circuit, &settings).unwrap();
+        let mut run = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Failed);
 
-        assert_eq!(run.snapshot.analysis, Analysis::Transient);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
         assert_eq!(run.snapshot.failed_time, Some(1e-3));
         assert!(run.snapshot.latest.is_none());
         assert!(run.snapshot.history.is_empty());
@@ -1404,11 +1398,11 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut overloaded = Run::start(circuit.clone(), &first_step).unwrap();
+        let mut overloaded = start_run(circuit.clone(), &first_step).unwrap();
         await_snapshot(&mut overloaded, |snapshot| {
             snapshot.state == State::Completed
         });
-        assert_eq!(overloaded.snapshot.analysis, Analysis::Transient);
+        assert_eq!(overloaded.snapshot.analysis, AnalysisKind::Transient);
         assert_eq!(overloaded.snapshot.failed_time, None);
         let first_latest = overloaded.snapshot.latest.as_ref().unwrap();
         assert_eq!((first_latest.step, first_latest.time), (1, 1e-3));
@@ -1432,11 +1426,11 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut continued = Run::start(circuit, &two_steps).unwrap();
+        let mut continued = start_run(circuit, &two_steps).unwrap();
         await_snapshot(&mut continued, |snapshot| {
             snapshot.state == State::Completed
         });
-        assert_eq!(continued.snapshot.analysis, Analysis::Transient);
+        assert_eq!(continued.snapshot.analysis, AnalysisKind::Transient);
         assert_eq!(continued.snapshot.failed_time, None);
         assert_eq!(continued.snapshot.history.len(), 2);
         assert!(
@@ -1473,7 +1467,7 @@ mod tests {
         }
     }
 
-    fn mailbox_run(analysis: Analysis) -> (Run, Publisher) {
+    fn mailbox_run(analysis: AnalysisKind) -> (Run, Publisher) {
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let (commands, receiver) = mpsc::channel();
         drop(receiver);
@@ -1502,9 +1496,9 @@ mod tests {
 
     #[test]
     fn mailbox_batches_published_before_poll_keep_every_sample() {
-        let (mut run, mut publisher) = mailbox_run(Analysis::Transient);
+        let (mut run, mut publisher) = mailbox_run(AnalysisKind::Transient);
         let mut worker = Snapshot {
-            analysis: Analysis::Transient,
+            analysis: AnalysisKind::Transient,
             ..Snapshot::default()
         };
         for step in 1..=5 {
@@ -1532,9 +1526,9 @@ mod tests {
 
     #[test]
     fn mailbox_batches_across_thinning_compaction_keep_every_retained_sample() {
-        let (mut run, mut publisher) = mailbox_run(Analysis::Transient);
+        let (mut run, mut publisher) = mailbox_run(AnalysisKind::Transient);
         let mut worker = Snapshot {
-            analysis: Analysis::Transient,
+            analysis: AnalysisKind::Transient,
             ..Snapshot::default()
         };
         let mut publishes = 0;
@@ -1576,7 +1570,7 @@ mod tests {
 
     #[test]
     fn mailbox_live_publishes_before_poll_keep_the_rolling_history_correct() {
-        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let (mut run, mut publisher) = mailbox_run(AnalysisKind::DcOperatingPoint);
         let mut worker = Snapshot::default();
         for step in 0..1000 {
             let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
@@ -1609,7 +1603,7 @@ mod tests {
 
     #[test]
     fn mailbox_live_burst_keeps_history_bounded_and_keeps_latest_samples() {
-        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let (mut run, mut publisher) = mailbox_run(AnalysisKind::DcOperatingPoint);
         let mut worker = Snapshot::default();
         for step in 0..5000 {
             let outcome = worker.record(dummy_sample(step, step as f64), true, false, false);
@@ -1627,7 +1621,7 @@ mod tests {
 
     #[test]
     fn mailbox_live_bursts_without_polling_stay_bounded() {
-        let (mut run, mut publisher) = mailbox_run(Analysis::Dc);
+        let (mut run, mut publisher) = mailbox_run(AnalysisKind::DcOperatingPoint);
         let mut worker = Snapshot::default();
         let queued = |publisher: &Publisher| -> usize {
             let mailbox = publisher.mailbox.lock().unwrap();
@@ -1679,10 +1673,10 @@ mod tests {
             save_from: 2.0,
             ..Settings::default()
         };
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
-        assert_eq!(run.snapshot.analysis, Analysis::Dc);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::DcOperatingPoint);
         assert_eq!(run.snapshot.retained_count, 9_999);
         assert_eq!(run.snapshot.history.len(), 2501);
         assert!(run.snapshot.history.len() <= TIMED_HISTORY_LIMIT);
@@ -1714,7 +1708,7 @@ mod tests {
             save_from: 10.0,
             ..Settings::default()
         };
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
 
         let samples: Vec<_> = run
@@ -1735,7 +1729,7 @@ mod tests {
             save_from: 0.0,
             ..Settings::default()
         };
-        let mut run = Run::start(divider(), &settings).unwrap();
+        let mut run = start_run(divider(), &settings).unwrap();
         await_snapshot(&mut run, |snapshot| {
             snapshot
                 .latest
@@ -1782,7 +1776,7 @@ mod tests {
             ..Settings::default()
         };
         assert_eq!(settings.timestep, 1e-3);
-        let mut unpaced = Run::start(
+        let mut unpaced = start_run(
             circuit.clone(),
             &Settings {
                 unlimited: true,
@@ -1797,7 +1791,7 @@ mod tests {
                 .is_some_and(|sample| sample.step >= 10)
         });
         assert_eq!(unpaced.snapshot.state, State::Running);
-        assert_eq!(unpaced.snapshot.analysis, Analysis::Transient);
+        assert_eq!(unpaced.snapshot.analysis, AnalysisKind::Transient);
         // The worker may have rolled its history before the first UI poll.
         let reference = unpaced
             .snapshot
@@ -1808,7 +1802,7 @@ mod tests {
             .clone();
         drop(unpaced);
 
-        let mut paced = Run::start(circuit, &settings).unwrap();
+        let mut paced = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut paced, |snapshot| {
             snapshot
                 .latest
@@ -1816,7 +1810,7 @@ mod tests {
                 .is_some_and(|sample| sample.step >= reference.step)
         });
         assert_eq!(paced.snapshot.state, State::Running);
-        assert_eq!(paced.snapshot.analysis, Analysis::Transient);
+        assert_eq!(paced.snapshot.analysis, AnalysisKind::Transient);
         let at_time_constant = &paced.snapshot.history[9];
         assert_eq!((at_time_constant.step, at_time_constant.time), (10, 10e-3));
         let expected = 10.0 * (1.0 - (1.0_f64 / 1.1).powi(10));
@@ -1844,7 +1838,7 @@ mod tests {
             ..Settings::default()
         };
         let started = Instant::now();
-        let mut run = Run::start(circuit, &settings).unwrap();
+        let mut run = start_run(circuit, &settings).unwrap();
         await_snapshot(&mut run, |snapshot| snapshot.latest.is_some());
         assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 1);
         assert!(started.elapsed() < REFRESH * 4);
@@ -1861,5 +1855,255 @@ mod tests {
         });
         assert_eq!(run.snapshot.latest.as_ref().unwrap().step, paused_step + 1);
         assert!(resumed.elapsed() < REFRESH * 4);
+    }
+
+    fn dc_rc_reference() -> Circuit {
+        let mut circuit = rc_reference();
+        circuit.components[0].params = ComponentParams::Voltage { volts: 10.0 };
+        circuit
+    }
+
+    #[test]
+    fn default_settings_use_auto_and_resolve_circuits_through_core_policy() {
+        let settings = Settings::default();
+        assert_eq!(settings.analysis, AnalysisPreference::Auto);
+
+        let resistive = divider();
+        let cap_rc = dc_rc_reference();
+        let step_rc = rc_reference();
+
+        assert_eq!(
+            settings.analysis.resolve(&resistive),
+            AnalysisKind::DcOperatingPoint
+        );
+        assert_eq!(settings.analysis.resolve(&cap_rc), AnalysisKind::Transient);
+        assert_eq!(settings.analysis.resolve(&step_rc), AnalysisKind::Transient);
+        assert_eq!(
+            AnalysisPreference::DcOperatingPoint.resolve(&cap_rc),
+            AnalysisKind::DcOperatingPoint
+        );
+        assert_eq!(
+            AnalysisPreference::Transient.resolve(&resistive),
+            AnalysisKind::Transient
+        );
+    }
+
+    #[test]
+    fn manual_dc_with_capacitor_runs_timed_and_live_with_source_edits() {
+        let design = dc_rc_reference();
+
+        // Timed manual DC on RC circuit solves capacitor as ideal open circuit (10 V, 0 A, 0 W).
+        let timed_settings = Settings {
+            analysis: AnalysisPreference::DcOperatingPoint,
+            mode: Mode::Timed,
+            timestep: 1e-3,
+            end: 2e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut timed = start_run(design.clone(), &timed_settings).unwrap();
+        await_snapshot(&mut timed, |snapshot| snapshot.state == State::Completed);
+        assert_eq!(timed.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+        assert!(timed.snapshot.diagnostics.is_empty());
+        assert!(!timed.can_edit_sources());
+        let latest = timed.snapshot.latest.as_ref().unwrap();
+        assert_eq!((latest.step, latest.time), (2, 2e-3));
+        assert!((latest.solution.readings[0].voltage - 10.0).abs() < 1e-12);
+        assert!(latest.solution.readings[1].voltage.abs() < 1e-12);
+        assert!(latest.solution.readings[1].current.unwrap().abs() < 1e-12);
+        assert!((latest.solution.readings[2].voltage - 10.0).abs() < 1e-12);
+        assert_eq!(latest.solution.readings[2].current, Some(0.0));
+        assert_eq!(latest.solution.readings[2].power(), Some(0.0));
+
+        // Live manual DC on RC circuit allows live DC source editing and retains DC across pause/resume.
+        let live_settings = Settings {
+            analysis: AnalysisPreference::DcOperatingPoint,
+            mode: Mode::Live,
+            timestep: 60.0,
+            ..Settings::default()
+        };
+        let mut live = start_run(design.clone(), &live_settings).unwrap();
+        await_snapshot(&mut live, |snapshot| snapshot.latest.is_some());
+        assert_eq!(live.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+        assert!(live.can_edit_sources());
+        assert!(
+            (live.snapshot.latest.as_ref().unwrap().solution.readings[2].voltage - 10.0).abs()
+                < 1e-12
+        );
+
+        live.pause();
+        await_snapshot(&mut live, |snapshot| snapshot.state == State::Paused);
+        assert_eq!(live.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+        assert!(live.can_edit_sources());
+        live.queue_source(0, 20.0).unwrap();
+
+        live.resume();
+        await_snapshot(&mut live, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 1)
+        });
+        assert_eq!(live.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+        let updated = live.snapshot.latest.as_ref().unwrap();
+        assert!((updated.solution.readings[2].voltage - 20.0).abs() < 1e-12);
+        assert_eq!(updated.solution.readings[2].current, Some(0.0));
+        assert_eq!(updated.solution.readings[2].power(), Some(0.0));
+        assert_eq!(
+            design.components[0].params.live_dc_source_value(),
+            Some(10.0)
+        );
+    }
+
+    #[test]
+    fn manual_dc_rejects_step_voltage_without_silent_fallback() {
+        let mut constant_step = divider();
+        constant_step.components[0].params = ComponentParams::StepVoltage {
+            initial_volts: 5.0,
+            final_volts: 5.0,
+            transition_seconds: 0.0,
+        };
+
+        for circuit in [rc_reference(), constant_step] {
+            for mode in [Mode::Timed, Mode::Live] {
+                let settings = Settings {
+                    analysis: AnalysisPreference::DcOperatingPoint,
+                    mode,
+                    timestep: 1e-3,
+                    end: 2e-3,
+                    ..Settings::default()
+                };
+                let mut run = start_run(circuit.clone(), &settings).unwrap();
+                await_snapshot(&mut run, |snapshot| snapshot.state == State::Failed);
+                assert_eq!(run.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+                assert!(run.snapshot.latest.is_none());
+                assert!(run.snapshot.history.is_empty());
+                assert!(!run.can_edit_sources());
+                assert!(
+                    run.snapshot.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.message.contains("Step voltage sources")
+                            && diagnostic.message.contains("Auto or Transient")
+                            && diagnostic.message.contains("DC voltage source")
+                    }),
+                    "{:?}",
+                    run.snapshot.diagnostics
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manual_transient_runs_purely_resistive_circuits_with_constant_readings() {
+        let current_load =
+            persistence::decode(include_str!("../../../examples/current-load.crtm")).unwrap();
+        for circuit in [divider(), current_load] {
+            let expected = solver::solve(&circuit).unwrap();
+            let settings = Settings {
+                analysis: AnalysisPreference::Transient,
+                mode: Mode::Timed,
+                timestep: 1e-3,
+                end: 2.5e-3,
+                save_from: 0.0,
+                ..Settings::default()
+            };
+            let mut run = start_run(circuit.clone(), &settings).unwrap();
+            await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+
+            assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
+            assert!(run.snapshot.diagnostics.is_empty());
+            assert!(!run.can_edit_sources());
+            assert_eq!(
+                run.snapshot
+                    .history
+                    .iter()
+                    .map(|sample| (sample.step, sample.time))
+                    .collect::<Vec<_>>(),
+                [(1, 1e-3), (2, 2e-3), (3, 2.5e-3)]
+            );
+            for sample in &run.snapshot.history {
+                for (actual, dc) in sample.solution.readings.iter().zip(&expected.readings) {
+                    assert!((actual.voltage - dc.voltage).abs() < 1e-12);
+                    match (actual.current, dc.current) {
+                        (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12),
+                        (None, None) => {}
+                        other => panic!("mismatched current: {other:?}"),
+                    }
+                    match (actual.power(), dc.power()) {
+                        (Some(a), Some(b)) => assert!((a - b).abs() < 1e-12),
+                        (None, None) => {}
+                        other => panic!("mismatched power: {other:?}"),
+                    }
+                }
+            }
+
+            // Timed zero-end resistive transient completes without inventing a t = 0 sample.
+            let zero_end = Settings {
+                end: 0.0,
+                save_from: 0.0,
+                ..settings
+            };
+            let mut empty_run = start_run(circuit, &zero_end).unwrap();
+            await_snapshot(&mut empty_run, |snapshot| {
+                snapshot.state == State::Completed
+            });
+            assert_eq!(empty_run.snapshot.analysis, AnalysisKind::Transient);
+            assert!(empty_run.snapshot.latest.is_none());
+            assert!(empty_run.snapshot.history.is_empty());
+        }
+    }
+
+    #[test]
+    fn live_manual_transient_on_resistive_circuit_preserves_analysis_and_blocks_source_edits() {
+        let circuit = divider();
+        let expected = solver::solve(&circuit).unwrap();
+        let mut settings = Settings {
+            analysis: AnalysisPreference::Transient,
+            mode: Mode::Live,
+            timestep: 1e-3,
+            unlimited: true,
+            ..Settings::default()
+        };
+        let mut run = start_run(circuit, &settings).unwrap();
+        // Changing external Settings after Run::start must not alter the active run's analysis.
+        settings.analysis = AnalysisPreference::DcOperatingPoint;
+        assert_eq!(settings.analysis, AnalysisPreference::DcOperatingPoint);
+
+        await_snapshot(&mut run, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 3)
+        });
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
+        assert!(!run.can_edit_sources());
+        assert_eq!(
+            run.queue_source(0, 20.0).unwrap_err(),
+            "Live source edits are not supported during transient runs."
+        );
+
+        run.pause();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Paused);
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
+        assert!(!run.can_edit_sources());
+        let paused_step = run.snapshot.latest.as_ref().unwrap().step;
+        let paused_time = run.snapshot.latest.as_ref().unwrap().time;
+
+        run.resume();
+        await_snapshot(&mut run, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step > paused_step)
+        });
+        assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
+        assert!(!run.can_edit_sources());
+        let latest = run.snapshot.latest.as_ref().unwrap();
+        assert!(latest.time > paused_time);
+        assert!((latest.solution.readings[4].voltage - expected.readings[4].voltage).abs() < 1e-12);
+        assert!(
+            (latest.solution.readings[3].current.unwrap() - expected.readings[3].current.unwrap())
+                .abs()
+                < 1e-12
+        );
     }
 }

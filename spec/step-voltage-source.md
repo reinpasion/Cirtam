@@ -76,8 +76,12 @@ Backward Euler. They support a target speed or unpaced operation, and source
 values are fixed for the duration of the transient run. Both modes plot
 retained samples with direct sample-to-sample segments. Timed history thins to
 at most 4,096 samples and keeps the final step. Live history keeps the latest
-1,024 samples. DC-only solves, including `cirtam-inspect`, still reject step
-voltage sources and direct users to the desktop app.
+1,024 samples.
+
+**Auto** selects Transient for any step source. Manual **DC Operating Point**
+and `cirtam-inspect` reject every step source, even when both voltage levels
+are equal. Neither endpoint is substituted. Choose Auto or Transient in the
+desktop app, or replace the step with a constant DC source for a DC solve.
 
 ## Capacitor reference case
 

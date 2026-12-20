@@ -160,7 +160,11 @@ fn inspector_directs_step_voltage_sources_to_desktop_timed_mode() {
     );
     let message = diagnostic["message"].as_str().unwrap();
     assert!(
-        message.contains("Timed mode") && message.contains("desktop app"),
+        message.contains("Step voltage sources")
+            && message.contains("DC operating-point analysis")
+            && message.contains("Auto or Transient")
+            && message.contains("desktop app")
+            && message.contains("DC voltage source"),
         "{message}"
     );
 }
@@ -173,10 +177,11 @@ fn step_voltage_sources_explain_timed_transient_analysis_while_dc_sources_still_
     assert_eq!(diagnostics[0].severity, Severity::Serious);
     assert_eq!(diagnostics[0].location, Some(Location::Component(0)));
     let message = &diagnostics[0].message;
-    assert!(message.contains("Step voltage source"), "{message}");
-    assert!(message.contains("transient analysis"), "{message}");
-    assert!(message.contains("Timed mode"), "{message}");
+    assert!(message.contains("Step voltage sources"), "{message}");
+    assert!(message.contains("DC operating-point analysis"), "{message}");
+    assert!(message.contains("Auto or Transient"), "{message}");
     assert!(message.contains("desktop app"), "{message}");
+    assert!(message.contains("DC voltage source"), "{message}");
     assert!(!message.contains("not available"), "{message}");
 
     let divider = persistence::decode(DIVIDER).unwrap();

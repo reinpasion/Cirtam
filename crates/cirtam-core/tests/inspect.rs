@@ -74,6 +74,12 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
     let tool = &tools[0]["name"];
     assert_eq!(tool, "inspect_circuit");
     assert_eq!(tools[0]["inputSchema"]["required"], json!(["path"]));
+    let description = tools[0]["description"].as_str().unwrap();
+    assert!(
+        description.contains("DC operating-point analysis only")
+            && description.contains("transient analysis is not supported"),
+        "{description}"
+    );
 
     let [divider, legacy, rc_charge, diagnostic] = inputs.each_ref().map(|path| {
         let cli = Command::new(INSPECTOR).arg(path).output().unwrap();
@@ -94,19 +100,33 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
         cli
     });
 
+    assert_eq!(divider["analysis"], "dc_operating_point");
     assert_eq!(divider["format_version"], 3);
     assert_eq!(divider["wire_segments"], 11);
     assert_eq!(divider["nets"].as_array().unwrap().len(), 4);
     assert_eq!(divider["diagnostics"], json!([]));
-    near(&divider["dc_readings"][4]["voltage_volts"], 5.0);
+    near(&divider["dc_readings"][0]["power_watts"], -0.05);
+    near(&divider["dc_readings"][1]["power_watts"], 0.025);
+    near(&divider["dc_readings"][2]["power_watts"], 0.025);
     near(&divider["dc_readings"][3]["current_amps"], 0.005);
+    near(&divider["dc_readings"][3]["power_watts"], 0.0);
+    near(&divider["dc_readings"][4]["voltage_volts"], 5.0);
+    near(&divider["dc_readings"][4]["power_watts"], 0.0);
+    assert_eq!(divider["dc_readings"][5]["current_amps"], Value::Null);
+    assert_eq!(divider["dc_readings"][5]["power_watts"], Value::Null);
 
+    assert_eq!(legacy["analysis"], "dc_operating_point");
     assert_eq!(legacy["format_version"], 3);
     assert_eq!(legacy["wire_segments"], 5);
     assert_eq!(legacy["nets"].as_array().unwrap().len(), 2);
+    near(&legacy["dc_readings"][0]["power_watts"], -0.004);
     near(&legacy["dc_readings"][1]["voltage_volts"], 2.0);
     near(&legacy["dc_readings"][1]["current_amps"], 0.002);
+    near(&legacy["dc_readings"][1]["power_watts"], 0.004);
+    assert_eq!(legacy["dc_readings"][2]["current_amps"], Value::Null);
+    assert_eq!(legacy["dc_readings"][2]["power_watts"], Value::Null);
 
+    assert_eq!(rc_charge["analysis"], "dc_operating_point");
     assert_eq!(rc_charge["format_version"], 3);
     assert_eq!(rc_charge["wire_segments"], 6);
     assert_eq!(rc_charge["nets"].as_array().unwrap().len(), 3);
@@ -120,25 +140,37 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
     );
     let rc_message = rc_error["message"].as_str().unwrap();
     assert!(
-        rc_message.contains("Step voltage")
-            && rc_message.contains("transient analysis")
-            && rc_message.contains("Timed mode")
-            && rc_message.contains("desktop app"),
+        rc_message.contains("Step voltage sources")
+            && rc_message.contains("DC operating-point analysis")
+            && rc_message.contains("Auto or Transient")
+            && rc_message.contains("desktop app")
+            && rc_message.contains("DC voltage source"),
         "{rc_message}"
     );
 
+    assert_eq!(diagnostic["analysis"], "dc_operating_point");
     assert_eq!(diagnostic["format_version"], 3);
     assert_eq!(diagnostic["wire_segments"], 4);
     assert_eq!(diagnostic["dc_readings"], Value::Null);
-    let error = &diagnostic["diagnostics"][0];
-    assert_eq!(error["severity"], "serious");
-    assert_eq!(error["location"], json!({"kind": "component", "index": 1}));
-    let message = error["message"].as_str().unwrap();
-    assert!(message.contains("Capacitor"), "{message}");
-    assert!(message.contains("transient analysis"), "{message}");
-    assert!(message.contains("Timed mode"), "{message}");
-    assert!(message.contains("desktop app"), "{message}");
-    assert!(!message.contains("later release"), "{message}");
+    let diagnostics = diagnostic["diagnostics"].as_array().unwrap();
+    assert!(
+        diagnostics.iter().any(|entry| {
+            entry["severity"] == "serious"
+                && entry["location"].is_null()
+                && entry["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Missing ground"))
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(
+        !diagnostics.iter().any(|entry| {
+            entry["message"]
+                .as_str()
+                .is_some_and(|message| message.contains("Capacitors require transient analysis"))
+        }),
+        "{diagnostics:?}"
+    );
     let nets = diagnostic["nets"].as_array().unwrap();
     assert_eq!(nets.len(), 4);
     for (nodes, wires, component, label) in [
@@ -218,6 +250,19 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
         assert!(text.contains(expected), "{text}");
     }
 
+    let unsupported_arg = exchange(json!({
+        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+        "params": {
+            "name": tool,
+            "arguments": {"path": inputs[0], "analysis": "transient"}
+        }
+    }));
+    assert_eq!(unsupported_arg["error"]["code"], -32602);
+    assert!(unsupported_arg["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("DC operating-point analysis only"));
+
     let ping = exchange(json!({"jsonrpc": "2.0", "id": 4, "method": "ping"}));
     assert_eq!(ping["result"], json!({}));
 
@@ -228,6 +273,265 @@ fn cli_and_stdio_inspect_the_same_saved_circuits() {
     assert!(server.wait().unwrap().success());
     reader.join().unwrap();
     assert!(receive.try_recv().is_err());
+}
+
+fn temp_crtm(tag: &str, circuit: &cirtam_core::circuit::Circuit) -> std::path::PathBuf {
+    let path =
+        std::env::temp_dir().join(format!("cirtam-inspect-{tag}-{}.crtm", std::process::id()));
+    fs::write(&path, cirtam_core::persistence::encode(circuit).unwrap()).unwrap();
+    path
+}
+
+fn inspect_cli_and_mcp(path: &Path) -> (String, Value) {
+    let cli = Command::new(INSPECTOR).arg(path).output().unwrap();
+    assert!(
+        cli.status.success(),
+        "{}",
+        String::from_utf8_lossy(&cli.stderr)
+    );
+    let cli_text = String::from_utf8(cli.stdout).unwrap();
+    let cli_json: Value = serde_json::from_str(&cli_text).unwrap();
+
+    let mut server = Command::new(INSPECTOR)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let stdout = server.stdout.take().unwrap();
+    let request = json!({
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "inspect_circuit", "arguments": {"path": path}}
+    });
+    writeln!(stdin, "{request}").unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    let line = BufReader::new(stdout).lines().next().unwrap().unwrap();
+    assert!(server.wait().unwrap().success());
+    let response: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(response["result"]["structuredContent"], cli_json);
+    let mcp_text = response["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(serde_json::from_str::<Value>(mcp_text).unwrap(), cli_json);
+    (cli_text, cli_json)
+}
+
+#[test]
+fn inspector_supports_capacitor_dc_readings_and_floating_node_diagnostics() {
+    use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
+    use cirtam_core::topology::Connections;
+
+    // 1. Reference DC RC circuit: 10 V DC -> 1 kOhm -> 10 uF -> Ground.
+    let mut rc =
+        cirtam_core::persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+    rc.components[0].params = ComponentParams::Voltage { volts: 10.0 };
+    let rc_path = temp_crtm("rc-dc", &rc);
+    let (_, report) = inspect_cli_and_mcp(&rc_path);
+    let _ = fs::remove_file(&rc_path);
+
+    assert_eq!(report["analysis"], "dc_operating_point");
+    assert_eq!(report["diagnostics"], json!([]));
+    near(&report["dc_readings"][0]["voltage_volts"], 10.0);
+    near(&report["dc_readings"][0]["current_amps"], 0.0);
+    near(&report["dc_readings"][0]["power_watts"], 0.0);
+    near(&report["dc_readings"][1]["voltage_volts"], 0.0);
+    near(&report["dc_readings"][1]["current_amps"], 0.0);
+    near(&report["dc_readings"][1]["power_watts"], 0.0);
+    near(&report["dc_readings"][2]["voltage_volts"], 10.0);
+    near(&report["dc_readings"][2]["current_amps"], 0.0);
+    near(&report["dc_readings"][2]["power_watts"], 0.0);
+    assert_eq!(report["dc_readings"][3]["current_amps"], Value::Null);
+    assert_eq!(report["dc_readings"][3]["power_watts"], Value::Null);
+
+    // 2. Reversed-polarity capacitor (-10 V, 0 A) and reversed source (0 / -1) must not emit "-0.0".
+    let mut reversed = rc;
+    reversed.components[0].params = ComponentParams::Voltage { volts: -10.0 };
+    let rev_path = temp_crtm("rc-dc-rev", &reversed);
+    let (rev_text, rev_report) = inspect_cli_and_mcp(&rev_path);
+    let _ = fs::remove_file(&rev_path);
+    let rev_core = cirtam_core::solver::solve(&reversed).unwrap();
+    for (actual, expected) in rev_report["dc_readings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .zip(&rev_core.readings)
+    {
+        near(&actual["voltage_volts"], expected.voltage);
+        assert_eq!(actual["current_amps"].as_f64(), expected.current);
+        assert_eq!(
+            actual["power_watts"].as_f64(),
+            expected.power().filter(|p| p.is_finite())
+        );
+    }
+    near(&rev_report["dc_readings"][2]["voltage_volts"], -10.0);
+    near(&rev_report["dc_readings"][2]["current_amps"], 0.0);
+    near(&rev_report["dc_readings"][2]["power_watts"], 0.0);
+    assert!(
+        !rev_text.contains("-0.0"),
+        "JSON output must normalize negative zero: {rev_text}"
+    );
+
+    // 3. Series capacitors creating a floating internal node match core diagnostics.
+    let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+    source.rotation = 1;
+    source.params = ComponentParams::Voltage { volts: 10.0 };
+    let mut c1 = Component::new(Kind::Capacitor, Point(0, -2));
+    c1.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut c2 = Component::new(Kind::Capacitor, Point(6, 0));
+    c2.rotation = 1;
+    c2.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut ground = Component::new(Kind::Ground, Point(0, 6));
+    ground.rotation = 1;
+    let floating = Circuit {
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+            wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+            ..Default::default()
+        },
+        components: vec![source, c1, c2, ground],
+        wires: vec![
+            Wire(Point(-6, -2), Point(-2, -2)),
+            Wire(Point(2, -2), Point(6, -2)),
+            Wire(Point(-6, 2), Point(0, 4)),
+            Wire(Point(0, 4), Point(6, 2)),
+        ],
+    };
+    let core_diagnostics = cirtam_core::solver::solve(&floating).unwrap_err();
+    let float_path = temp_crtm("rc-dc-floating", &floating);
+    let (_, float_report) = inspect_cli_and_mcp(&float_path);
+    let _ = fs::remove_file(&float_path);
+
+    assert_eq!(float_report["analysis"], "dc_operating_point");
+    assert_eq!(float_report["dc_readings"], Value::Null);
+    let diagnostics = float_report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), core_diagnostics.len());
+    for (actual, expected) in diagnostics.iter().zip(&core_diagnostics) {
+        assert_eq!(actual["message"].as_str().unwrap(), expected.message);
+    }
+    assert!(diagnostics.iter().any(|d| {
+        d["severity"] == "serious"
+            && d["location"] == json!({"kind": "component", "index": 1})
+            && d["message"]
+                .as_str()
+                .unwrap()
+                .contains("Terminal 2 is floating")
+    }));
+    assert!(diagnostics.iter().any(|d| {
+        d["severity"] == "serious"
+            && d["location"] == json!({"kind": "component", "index": 2})
+            && d["message"]
+                .as_str()
+                .unwrap()
+                .contains("Terminal 1 is floating")
+    }));
+}
+
+#[test]
+fn inspector_distinguishes_power_overflow_from_undefined_ground_power() {
+    use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
+    use cirtam_core::topology::Connections;
+
+    // V1 (1e200 V) in parallel with I1 (1e200 A) and Ground: V and I are finite,
+    // but derived V * I overflows f64 on components 0 and 1 while Ground power is undefined.
+    let mut voltage = Component::new(Kind::Voltage, Point(-4, 0));
+    voltage.rotation = 1;
+    voltage.params = ComponentParams::Voltage { volts: 1e200 };
+    let mut current = Component::new(Kind::Current, Point(4, 0));
+    current.rotation = 1;
+    current.params = ComponentParams::Current { amperes: 1e200 };
+    let mut ground = Component::new(Kind::Ground, Point(0, 6));
+    ground.rotation = 1;
+
+    let circuit = Circuit {
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+            wires: vec![[0, 2], [1, 4], [4, 3]],
+            ..Default::default()
+        },
+        components: vec![voltage, current, ground],
+        wires: vec![
+            Wire(Point(-4, -2), Point(4, -2)),
+            Wire(Point(-4, 2), Point(0, 4)),
+            Wire(Point(0, 4), Point(4, 2)),
+        ],
+    };
+
+    let path = temp_crtm("power-overflow", &circuit);
+    let (raw_text, report) = inspect_cli_and_mcp(&path);
+    let _ = fs::remove_file(&path);
+
+    assert_eq!(report["analysis"], "dc_operating_point");
+    assert!(
+        !raw_text.contains("Infinity") && !raw_text.contains("NaN"),
+        "{raw_text}"
+    );
+    let readings = report["dc_readings"].as_array().unwrap();
+    assert_eq!(readings.len(), 3);
+    // Overflowing components keep finite V and I, report null power_watts, and carry diagnostics.
+    assert_eq!(readings[0]["voltage_volts"].as_f64(), Some(1e200));
+    assert_eq!(readings[0]["current_amps"].as_f64(), Some(-1e200));
+    assert_eq!(readings[0]["power_watts"], Value::Null);
+    assert_eq!(readings[1]["voltage_volts"].as_f64(), Some(1e200));
+    assert_eq!(readings[1]["current_amps"].as_f64(), Some(1e200));
+    assert_eq!(readings[1]["power_watts"], Value::Null);
+    // Ground has electrically undefined current and power, with NO diagnostic.
+    assert_eq!(readings[2]["voltage_volts"].as_f64(), Some(0.0));
+    assert_eq!(readings[2]["current_amps"], Value::Null);
+    assert_eq!(readings[2]["power_watts"], Value::Null);
+
+    let diagnostics = report["diagnostics"].as_array().unwrap();
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for index in [0, 1] {
+        assert!(
+            diagnostics.iter().any(|d| {
+                d["severity"] == "serious"
+                    && d["location"] == json!({"kind": "component", "index": index})
+                    && d["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("power exceeds the numeric range")
+            }),
+            "missing overflow diagnostic for component {index}: {diagnostics:?}"
+        );
+    }
+    assert!(
+        !diagnostics
+            .iter()
+            .any(|d| d["location"] == json!({"kind": "component", "index": 2})),
+        "ground must not receive an overflow diagnostic: {diagnostics:?}"
+    );
+}
+
+#[test]
+fn inspector_cli_communicates_dc_only_scope_and_rejects_unsupported_flags() {
+    let help = Command::new(INSPECTOR).arg("--help").output().unwrap();
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        stdout.contains("DC operating-point")
+            && stdout.contains("transient analysis is not supported"),
+        "{stdout}"
+    );
+
+    let divider = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/divider.crtm");
+    for args in [
+        vec![],
+        vec!["--transient".to_owned()],
+        vec![
+            "--analysis".to_owned(),
+            "transient".to_owned(),
+            divider.display().to_string(),
+        ],
+    ] {
+        let output = Command::new(INSPECTOR).args(&args).output().unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("DC operating-point")
+                && stderr.contains("transient analysis is not supported"),
+            "{args:?}: {stderr}"
+        );
+    }
 }
 
 fn near(actual: &Value, expected: f64) {

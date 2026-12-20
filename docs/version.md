@@ -2,6 +2,20 @@
 
 Completed updates are listed newest first.
 
+## 0.0.20 — Analysis selection and capacitor DC support
+
+- Choose Auto (default), DC Operating Point or Transient in the toolbar,
+  Simulation menu or settings. Both Timed and Live support either analysis.
+  Changing analysis clears completed or failed results.
+- DC treats capacitors as open circuits and diagnoses floating nodes.
+  Step sources still require Transient. Purely resistive circuits can now
+  run in Transient, and capacitors still start at 0 V.
+- Added `analysis` and signed `power_watts` to DC-only CLI and MCP reports.
+  Normalized negative zero in readings and flagged derived power overflow
+  on the affected component.
+- Kept `.crtm` v3 unchanged. Analysis preferences stay in the session.
+  New and Open reset the preference to Auto on success.
+
 ## 0.0.19 — Typed components and v3 circuit files
 
 - Replaced flat component values with typed parameters and made explicit

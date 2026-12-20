@@ -9,6 +9,9 @@ use std::fs;
 use std::path::Path;
 use std::process::ExitCode;
 
+const USAGE: &str = "Usage: cirtam-inspect <file.crtm> | --mcp\n\
+Inspects electrical nets, diagnostics, and DC operating-point readings only (transient analysis is not supported in cirtam-inspect).";
+
 fn inspect(path: &Path) -> Result<Value, String> {
     let error = |message: &str| format!("{}: {message}", path.display());
     if !path
@@ -61,7 +64,8 @@ fn inspect(path: &Path) -> Result<Value, String> {
                     json!({
                         "component_index": component,
                         "voltage_volts": reading.voltage,
-                        "current_amps": reading.current
+                        "current_amps": reading.current,
+                        "power_watts": reading.power().filter(|power| power.is_finite())
                     })
                 })
                 .collect();
@@ -71,6 +75,7 @@ fn inspect(path: &Path) -> Result<Value, String> {
     };
     let diagnostics: Vec<_> = diagnostics.iter().map(diagnostic_json).collect();
     Ok(json!({
+        "analysis": "dc_operating_point",
         "format_version": format_version,
         "wire_segments": circuit.wires.len(),
         "nets": nets,
@@ -96,8 +101,14 @@ fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
     let result = match args.as_slice() {
         [arg] if arg == "--mcp" => mcp::serve().map_err(|error| error.to_string()),
-        [path] => inspect(Path::new(path)).map(|report| println!("{report:#}")),
-        _ => Err("Usage: cirtam-inspect <file.crtm> | --mcp".into()),
+        [arg] if arg == "--help" || arg == "-h" => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        [path] if !path.to_string_lossy().starts_with("--") => {
+            inspect(Path::new(path)).map(|report| println!("{report:#}"))
+        }
+        _ => Err(USAGE.into()),
     };
     if let Err(error) = result {
         eprintln!("{error}");
