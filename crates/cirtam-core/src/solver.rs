@@ -128,7 +128,7 @@ pub fn solve(circuit: &Circuit) -> Result<Solution, Vec<Diagnostic>> {
         }
         return Err(unsupported);
     }
-    solve_linear(circuit, None)
+    solve_linear(circuit, SolveMode::DcOperatingPoint)
 }
 
 #[derive(Clone, Copy)]
@@ -138,9 +138,16 @@ pub(crate) struct TransientStep<'a> {
     pub evaluation_time: f64,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum SolveMode<'a> {
+    DcOperatingPoint,
+    TransientPreSwitchDc,
+    TransientStep(TransientStep<'a>),
+}
+
 pub(crate) fn solve_linear(
     circuit: &Circuit,
-    transient: Option<TransientStep<'_>>,
+    mode: SolveMode<'_>,
 ) -> Result<Solution, Vec<Diagnostic>> {
     circuit
         .validate_geometry()
@@ -202,7 +209,8 @@ pub(crate) fn solve_linear(
         }
     }
 
-    let path_description = if transient.is_some() {
+    let is_transient_step = matches!(mode, SolveMode::TransientStep(_));
+    let path_description = if is_transient_step {
         "path to ground through wires, resistors, capacitors, voltage sources, or ammeters"
     } else {
         "DC path to ground through wires, resistors, voltage sources, or ammeters"
@@ -219,7 +227,7 @@ pub(crate) fn solve_linear(
                 "Both resistor terminals are on the same net. The resistor is bypassed.",
             )),
             Kind::Resistor => paths.join(a, b),
-            Kind::Capacitor if transient.is_some() => paths.join(a, b),
+            Kind::Capacitor if is_transient_step => paths.join(a, b),
             Kind::Voltage | Kind::Ammeter | Kind::StepVoltage => {
                 if a == b {
                     diagnostics.push(Diagnostic::serious(
@@ -245,13 +253,18 @@ pub(crate) fn solve_linear(
     }
     if has_ground {
         let reference_path = paths.root(0);
+        let floating_context = if matches!(mode, SolveMode::TransientPreSwitchDc) {
+            " during DC operating-point initialization"
+        } else {
+            ""
+        };
         for (index, (component, nodes)) in circuit.components.iter().zip(&terminals).enumerate() {
             for (terminal, _) in component.terminals().enumerate() {
                 if paths.root(nodes[terminal]) != reference_path {
                     diagnostics.push(Diagnostic::serious(
                         Some(Location::Component(index)),
                         format!(
-                            "Terminal {} is floating. It needs a {path_description}.",
+                            "Terminal {} is floating{floating_context}. It needs a {path_description}.",
                             terminal + 1
                         ),
                     ));
@@ -266,10 +279,16 @@ pub(crate) fn solve_linear(
                 if paths.root(node) != reference_path {
                     diagnostics.push(Diagnostic::serious(
                         Some(Location::Wire(index)),
-                        if transient.is_some() {
-                            "This wire is on a floating net with no path to ground."
-                        } else {
-                            "This wire is on a floating net with no DC path to ground."
+                        match mode {
+                            SolveMode::TransientStep(_) => {
+                                "This wire is on a floating net with no path to ground."
+                            }
+                            SolveMode::DcOperatingPoint => {
+                                "This wire is on a floating net with no DC path to ground."
+                            }
+                            SolveMode::TransientPreSwitchDc => {
+                                "This wire is on a floating net with no DC path to ground for transient initialization."
+                            }
                         },
                     ));
                 }
@@ -299,8 +318,8 @@ pub(crate) fn solve_linear(
                 stamp_conductance(&mut matrix, size, a, b, 1.0 / resistance, 0.0);
             }
             ComponentParams::Capacitor { .. } => {
-                // In DC operating point, an ideal capacitor is an open circuit and stamps nothing.
-                if let Some(step) = transient {
+                // In DC operating point (including transient t = 0⁻ init), an ideal capacitor is an open circuit.
+                if let SolveMode::TransientStep(step) = mode {
                     let terms =
                         match step
                             .state
@@ -339,14 +358,18 @@ pub(crate) fn solve_linear(
                 final_volts,
                 transition_seconds,
             } => {
-                let value = step_voltage_at(
-                    initial_volts,
-                    final_volts,
-                    transition_seconds,
-                    transient
-                        .expect("step sources require transient analysis")
-                        .evaluation_time,
-                );
+                let value = match mode {
+                    SolveMode::TransientStep(step) => step_voltage_at(
+                        initial_volts,
+                        final_volts,
+                        transition_seconds,
+                        step.evaluation_time,
+                    ),
+                    SolveMode::TransientPreSwitchDc => initial_volts,
+                    SolveMode::DcOperatingPoint => {
+                        unreachable!("standalone DC rejects step sources before solve_linear")
+                    }
+                };
                 stamp_branch(&mut matrix, size, branch, a, b, value);
                 branch += 1;
             }
@@ -385,7 +408,7 @@ pub(crate) fn solve_linear(
             ComponentParams::Voltmeter {} => (Some(0.0), None, None),
             ComponentParams::Ground {} => (None, None, None),
             ComponentParams::Capacitor { .. } => {
-                let current = if transient.is_some() {
+                let current = if is_transient_step {
                     let terms = capacitor_terms.next().expect("one companion per capacitor");
                     terms.conductance_siemens * voltage + terms.history_current_amps
                 } else {
@@ -412,11 +435,7 @@ pub(crate) fn solve_linear(
         }
         if let (Some(power), Some(rating)) = (resistor_power, power_rating) {
             if power > rating {
-                let analysis = if transient.is_some() {
-                    "Transient"
-                } else {
-                    "DC"
-                };
+                let analysis = if is_transient_step { "Transient" } else { "DC" };
                 diagnostics.push(Diagnostic::serious(
                     Some(Location::Component(index)),
                     format!("{analysis} dissipation of {power:.6} W exceeds the {rating} W power rating."),

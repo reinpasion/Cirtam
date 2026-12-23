@@ -1,6 +1,8 @@
 use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
 use cirtam_core::diagnostics::{Location, Severity};
-use cirtam_core::transient::{TransientConfig, TransientState};
+use cirtam_core::solver;
+use cirtam_core::topology::Connections;
+use cirtam_core::transient::{TransientConfig, TransientInitialization, TransientState};
 
 #[test]
 fn transient_runs_start_at_zero_with_independent_capacitor_history() {
@@ -739,4 +741,541 @@ fn saved_rc_example_round_trips_and_matches_first_millisecond_reference() {
     assert!((source.current.unwrap() + expected_current).abs() < 1e-12);
     assert_eq!(ground.voltage, 0.0);
     assert_eq!(ground.current, None);
+}
+
+fn near(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() < 1e-12, "{actual} != {expected}");
+}
+
+fn series_capacitors_floating_midpoint() -> Circuit {
+    let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+    source.rotation = 1;
+    source.params = ComponentParams::Voltage { volts: 10.0 };
+    let mut c1 = Component::new(Kind::Capacitor, Point(0, -2));
+    c1.rotation = 0;
+    c1.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut c2 = Component::new(Kind::Capacitor, Point(6, 0));
+    c2.rotation = 1;
+    c2.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut ground = Component::new(Kind::Ground, Point(0, 6));
+    ground.rotation = 1;
+
+    Circuit {
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+            wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+            ..Default::default()
+        },
+        components: vec![source, c1, c2, ground],
+        wires: vec![
+            Wire(Point(-6, -2), Point(-2, -2)),
+            Wire(Point(2, -2), Point(6, -2)),
+            Wire(Point(-6, 2), Point(0, 4)),
+            Wire(Point(0, 4), Point(6, 2)),
+        ],
+    }
+}
+
+#[test]
+fn dc_init_constant_10v_rc_starts_in_steady_state_while_zero_init_charges_from_zero() {
+    assert_eq!(
+        TransientInitialization::default(),
+        TransientInitialization::Zero
+    );
+
+    let mut circuit = series_rc(0.0);
+    circuit.components[0].params = ComponentParams::Voltage { volts: 10.0 };
+    let dt = TransientConfig::new(1e-3).unwrap();
+    let q: f64 = 10.0 / 11.0;
+
+    // DC initialization solves t = 0⁻ with capacitor open-circuited -> 10 V, 0 A steady state.
+    let mut dc_state =
+        TransientState::with_initialization(&circuit, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    assert_eq!(dc_state.time_seconds, 0.0);
+    near(dc_state.capacitor_voltage(1).unwrap(), 10.0);
+    for _ in 1..=5 {
+        let solution = dc_state.step_backward_euler(&circuit, dt).unwrap();
+        assert!(solution.diagnostics.is_empty());
+        near(solution.readings[1].voltage, 10.0);
+        near(solution.readings[1].current.unwrap(), 0.0);
+        near(solution.readings[2].voltage, 0.0);
+        near(solution.readings[2].current.unwrap(), 0.0);
+    }
+
+    // Zero initialization starts at 0 V and follows the exact Backward Euler charging curve.
+    let mut zero_state =
+        TransientState::with_initialization(&circuit, TransientInitialization::Zero).unwrap();
+    assert_eq!(zero_state, TransientState::initial(&circuit));
+    assert_eq!(zero_state.capacitor_voltage(1), Some(0.0));
+    for step in 1..=10 {
+        let solution = zero_state.step_backward_euler(&circuit, dt).unwrap();
+        let expected_v = 10.0 * (1.0 - q.powi(step));
+        let expected_i = (10.0 - expected_v) / 1000.0;
+        near(solution.readings[1].voltage, expected_v);
+        near(solution.readings[1].current.unwrap(), expected_i);
+    }
+}
+
+#[test]
+fn dc_init_step_sources_use_initial_volts_for_charge_bias_and_discharge() {
+    let dt = TransientConfig::new(1e-3).unwrap();
+    let q: f64 = 10.0 / 11.0;
+
+    // 1. Step 0 -> 10 V: starts at 0 V under DC init and matches zero-start exactly.
+    let step_0_to_10 = series_rc(0.0);
+    assert!(solver::solve(&step_0_to_10).is_err());
+    let mut state = TransientState::with_initialization(
+        &step_0_to_10,
+        TransientInitialization::DcOperatingPoint,
+    )
+    .unwrap();
+    let mut zero_ref = TransientState::initial(&step_0_to_10);
+    assert_eq!(state.capacitor_voltage(1), Some(0.0));
+    for step in 1..=10 {
+        let dc_sol = state.step_backward_euler(&step_0_to_10, dt).unwrap();
+        let zero_sol = zero_ref.step_backward_euler(&step_0_to_10, dt).unwrap();
+        near(dc_sol.readings[1].voltage, 10.0 * (1.0 - q.powi(step)));
+        assert_eq!(
+            dc_sol.readings[1].voltage.to_bits(),
+            zero_sol.readings[1].voltage.to_bits()
+        );
+    }
+
+    // 2. Step 5 -> 10 V: starts at 5 V; V_C[k] = 10 - 5 * q^k.
+    let mut step_5_to_10 = series_rc(0.0);
+    step_5_to_10.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 5.0,
+        final_volts: 10.0,
+        transition_seconds: 0.0,
+    };
+    assert!(solver::solve(&step_5_to_10).is_err());
+    let mut state = TransientState::with_initialization(
+        &step_5_to_10,
+        TransientInitialization::DcOperatingPoint,
+    )
+    .unwrap();
+    near(state.capacitor_voltage(1).unwrap(), 5.0);
+    for step in 1..=10 {
+        let sol = state.step_backward_euler(&step_5_to_10, dt).unwrap();
+        let expected_v = 10.0 - 5.0 * q.powi(step);
+        let expected_i = (10.0 - expected_v) / 1000.0;
+        near(sol.readings[1].voltage, expected_v);
+        near(sol.readings[1].current.unwrap(), expected_i);
+        if step == 1 {
+            near(sol.readings[1].voltage, 60.0 / 11.0);
+            near(sol.readings[1].current.unwrap(), 50.0 / 11_000.0);
+        }
+    }
+
+    // 3. Step 10 -> 0 V: starts at 10 V and discharges; V_C[k] = 10 * q^k.
+    let mut step_10_to_0 = series_rc(0.0);
+    step_10_to_0.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 10.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
+    assert!(solver::solve(&step_10_to_0).is_err());
+    let mut state = TransientState::with_initialization(
+        &step_10_to_0,
+        TransientInitialization::DcOperatingPoint,
+    )
+    .unwrap();
+    near(state.capacitor_voltage(1).unwrap(), 10.0);
+    for step in 1..=10 {
+        let sol = state.step_backward_euler(&step_10_to_0, dt).unwrap();
+        let expected_v = 10.0 * q.powi(step);
+        let expected_i = -expected_v / 1000.0;
+        near(sol.readings[1].voltage, expected_v);
+        near(sol.readings[1].current.unwrap(), expected_i);
+        if step == 1 {
+            near(sol.readings[1].voltage, 100.0 / 11.0);
+            near(sol.readings[1].current.unwrap(), -100.0 / 11_000.0);
+        }
+    }
+
+    // 4. Ramped step 5 -> 10 V over 2 ms: still initializes at initial_volts (5 V) at t = 0⁻.
+    let mut ramped = series_rc(2e-3);
+    ramped.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 5.0,
+        final_volts: 10.0,
+        transition_seconds: 2e-3,
+    };
+    let mut state =
+        TransientState::with_initialization(&ramped, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(state.capacitor_voltage(1).unwrap(), 5.0);
+    let step1 = state.step_backward_euler(&ramped, dt).unwrap();
+    near(step1.readings[0].voltage, 7.5);
+    near(step1.readings[1].voltage, (5.0 + 0.1 * 7.5) / 1.1);
+}
+
+#[test]
+fn dc_init_reversed_capacitor_preserves_signed_voltage_and_discharge_polarity() {
+    // Rotate the capacitor 180 degrees so terminal 1 connects to Ground and terminal 2 to the resistor.
+    let mut circuit = series_rc(0.0);
+    circuit.components[0].params = ComponentParams::StepVoltage {
+        initial_volts: 10.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
+    circuit.components[1].rotation = 2;
+    circuit.connections.wires[3] = [8, 3];
+    circuit.connections.wires[4] = [2, 9];
+    let dt = TransientConfig::new(1e-3).unwrap();
+    let q: f64 = 10.0 / 11.0;
+
+    let mut state =
+        TransientState::with_initialization(&circuit, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(state.capacitor_voltage(1).unwrap(), -10.0);
+    for step in 1..=5 {
+        let sol = state.step_backward_euler(&circuit, dt).unwrap();
+        let expected_v = -10.0 * q.powi(step);
+        // Terminal 1 is at 0 V and terminal 2 discharges from +10 V toward 0 V, so current flows 1 -> 2 (+).
+        let expected_i = -expected_v / 1000.0;
+        near(sol.readings[1].voltage, expected_v);
+        near(sol.readings[1].current.unwrap(), expected_i);
+    }
+
+    // Constant 10 V across reversed capacitor remains at -10 V, 0 A.
+    circuit.components[0].params = ComponentParams::Voltage { volts: 10.0 };
+    let mut constant_state =
+        TransientState::with_initialization(&circuit, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(constant_state.capacitor_voltage(1).unwrap(), -10.0);
+    let step1 = constant_state.step_backward_euler(&circuit, dt).unwrap();
+    near(step1.readings[1].voltage, -10.0);
+    near(step1.readings[1].current.unwrap(), 0.0);
+}
+
+#[test]
+fn dc_init_multiple_capacitors_initialize_coupled_divider_and_independent_branches() {
+    // 1. Coupled divider: Step(12 -> 0 V) -> R1(1k) -> node A -> R2(2k) -> GND,
+    //    C1(10 uF) from src to A (V_C1 = +4 V), C2(20 uF) from GND to A (reversed: V_C2 = -8 V).
+    let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
+    source.rotation = 1;
+    source.params = ComponentParams::StepVoltage {
+        initial_volts: 12.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
+    let mut r1 = Component::new(Kind::Resistor, Point(0, -2));
+    r1.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let mut r2 = Component::new(Kind::Resistor, Point(6, 0));
+    r2.rotation = 1;
+    r2.params = ComponentParams::Resistor {
+        ohms: 2000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let mut c1 = Component::new(Kind::Capacitor, Point(0, -6));
+    c1.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut c2 = Component::new(Kind::Capacitor, Point(12, 0));
+    c2.rotation = 3; // terminal 1 at bottom (GND), terminal 2 at top (node A)
+    c2.params = ComponentParams::Capacitor { farads: 20e-6 };
+    let mut ground = Component::new(Kind::Ground, Point(0, 6));
+    ground.rotation = 1;
+
+    let divider = Circuit {
+        connections: Connections {
+            terminals: vec![
+                vec![0, 1],
+                vec![2, 3],
+                vec![4, 5],
+                vec![6, 7],
+                vec![8, 9],
+                vec![10],
+            ],
+            wires: vec![
+                [0, 2],
+                [0, 6],
+                [3, 4],
+                [7, 4],
+                [4, 9],
+                [1, 10],
+                [5, 10],
+                [8, 10],
+            ],
+            ..Default::default()
+        },
+        components: vec![source, r1, r2, c1, c2, ground],
+        wires: vec![
+            Wire(Point(-6, -2), Point(-2, -2)),
+            Wire(Point(-6, -2), Point(-2, -6)),
+            Wire(Point(2, -2), Point(6, -2)),
+            Wire(Point(2, -6), Point(6, -2)),
+            Wire(Point(6, -2), Point(12, -2)),
+            Wire(Point(-6, 2), Point(0, 4)),
+            Wire(Point(6, 2), Point(0, 4)),
+            Wire(Point(12, 2), Point(0, 4)),
+        ],
+    };
+
+    let mut state =
+        TransientState::with_initialization(&divider, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(state.capacitor_voltage(3).unwrap(), 4.0);
+    near(state.capacitor_voltage(4).unwrap(), -8.0);
+    assert_eq!(state.capacitor_voltage(1), None);
+
+    // At t = 1 ms (V_src = 0 V), KCL at node A gives (1e-3 + 0.5e-3 + 10e-3 + 20e-3) * V_A = 0.16 - 0.04.
+    let dt = TransientConfig::new(1e-3).unwrap();
+    let step1 = state.step_backward_euler(&divider, dt).unwrap();
+    let expected_va = 80.0 / 21.0;
+    near(step1.readings[2].voltage, expected_va);
+    near(step1.readings[3].voltage, -expected_va);
+    near(step1.readings[4].voltage, -expected_va);
+
+    // 2. Two independent RC branches sharing ground (5 -> 10 V and 10 -> 0 V).
+    let mut v1 = Component::new(Kind::StepVoltage, Point(-12, 0));
+    v1.rotation = 1;
+    v1.params = ComponentParams::StepVoltage {
+        initial_volts: 5.0,
+        final_volts: 10.0,
+        transition_seconds: 0.0,
+    };
+    let mut rb1 = Component::new(Kind::Resistor, Point(-6, -2));
+    rb1.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let mut cb1 = Component::new(Kind::Capacitor, Point(-2, 0));
+    cb1.rotation = 1;
+    cb1.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut v2 = Component::new(Kind::StepVoltage, Point(4, 0));
+    v2.rotation = 1;
+    v2.params = ComponentParams::StepVoltage {
+        initial_volts: 10.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
+    let mut rb2 = Component::new(Kind::Resistor, Point(10, -2));
+    rb2.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let mut cb2 = Component::new(Kind::Capacitor, Point(14, 0));
+    cb2.rotation = 1;
+    cb2.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut gnd = Component::new(Kind::Ground, Point(0, 6));
+    gnd.rotation = 1;
+
+    let branches = Circuit {
+        connections: Connections {
+            terminals: vec![
+                vec![0, 1],
+                vec![2, 3],
+                vec![4, 5],
+                vec![6, 7],
+                vec![8, 9],
+                vec![10, 11],
+                vec![12],
+            ],
+            wires: vec![
+                [0, 2],
+                [3, 4],
+                [6, 8],
+                [9, 10],
+                [1, 12],
+                [5, 12],
+                [7, 12],
+                [11, 12],
+            ],
+            ..Default::default()
+        },
+        components: vec![v1, rb1, cb1, v2, rb2, cb2, gnd],
+        wires: vec![
+            Wire(Point(-12, -2), Point(-8, -2)),
+            Wire(Point(-4, -2), Point(-2, -2)),
+            Wire(Point(4, -2), Point(8, -2)),
+            Wire(Point(12, -2), Point(14, -2)),
+            Wire(Point(-12, 2), Point(0, 4)),
+            Wire(Point(-2, 2), Point(0, 4)),
+            Wire(Point(4, 2), Point(0, 4)),
+            Wire(Point(14, 2), Point(0, 4)),
+        ],
+    };
+
+    let mut branch_state =
+        TransientState::with_initialization(&branches, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(branch_state.capacitor_voltage(2).unwrap(), 5.0);
+    near(branch_state.capacitor_voltage(5).unwrap(), 10.0);
+    let step1 = branch_state.step_backward_euler(&branches, dt).unwrap();
+    near(step1.readings[2].voltage, 60.0 / 11.0);
+    near(step1.readings[5].voltage, 100.0 / 11.0);
+}
+
+#[test]
+fn dc_init_floating_nodes_and_unsolvable_operating_points_return_diagnostics() {
+    // 1. Two series capacitors: floating midpoint fails DC init, succeeds under zero init.
+    let series_caps = series_capacitors_floating_midpoint();
+    let diagnostics = TransientState::with_initialization(
+        &series_caps,
+        TransientInitialization::DcOperatingPoint,
+    )
+    .unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.severity == Severity::Serious
+                && d.location == Some(Location::Component(1))
+                && d.message
+                    .contains("Terminal 2 is floating during DC operating-point initialization")
+                && d.message.contains("DC path to ground")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.severity == Severity::Serious
+                && d.location == Some(Location::Component(2))
+                && d.message
+                    .contains("Terminal 1 is floating during DC operating-point initialization")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.severity == Severity::Serious
+                && d.location == Some(Location::Wire(1))
+                && d.message
+                    .contains("no DC path to ground for transient initialization")
+        }),
+        "{diagnostics:?}"
+    );
+
+    // Zero initialization still solves the same two-capacitor circuit.
+    let mut zero_state =
+        TransientState::with_initialization(&series_caps, TransientInitialization::Zero).unwrap();
+    let sol = zero_state
+        .step_backward_euler(&series_caps, TransientConfig::new(1e-3).unwrap())
+        .unwrap();
+    near(sol.readings[1].voltage, 5.0);
+    near(sol.readings[2].voltage, 5.0);
+
+    // 2. Current source feeding only a capacitor fails DC init with floating diagnostic.
+    let mut current_into_cap =
+        cirtam_core::persistence::decode(include_str!("../../../examples/current-load.crtm"))
+            .unwrap();
+    current_into_cap.components[1].params = ComponentParams::Capacitor { farads: 10e-6 };
+    let diagnostics = TransientState::with_initialization(
+        &current_into_cap,
+        TransientInitialization::DcOperatingPoint,
+    )
+    .unwrap_err();
+    assert!(
+        diagnostics.iter().any(|d| {
+            d.severity == Severity::Serious
+                && d.location == Some(Location::Component(1))
+                && d.message
+                    .contains("floating during DC operating-point initialization")
+        }),
+        "{diagnostics:?}"
+    );
+
+    // 3. Missing ground and singular equations fail DC init cleanly.
+    let mut singular = series_rc(0.0);
+    singular.components[2].params = ComponentParams::Resistor {
+        ohms: f64::MIN_POSITIVE,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let diagnostics =
+        TransientState::with_initialization(&singular, TransientInitialization::DcOperatingPoint)
+            .unwrap_err();
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Serious && d.message.contains("singular")),
+        "{diagnostics:?}"
+    );
+
+    // 4. Failed initialization does not alter an existing simulation state held by a caller.
+    let valid = series_rc(0.0);
+    let mut active_state =
+        TransientState::with_initialization(&valid, TransientInitialization::Zero).unwrap();
+    active_state
+        .step_backward_euler(&valid, TransientConfig::new(1e-3).unwrap())
+        .unwrap();
+    let snapshot = active_state.clone();
+    assert!(TransientState::with_initialization(
+        &series_caps,
+        TransientInitialization::DcOperatingPoint
+    )
+    .is_err());
+    assert_eq!(active_state, snapshot);
+}
+
+#[test]
+fn dc_init_pre_switch_resistor_overload_initializes_and_reports_latest_step_diagnostics() {
+    // 10 -> 0 V step feeding 1 kOhm (rated 20 mW) -> midpoint -> 1 kOhm || 10 uF -> GND.
+    // At t = 0⁻, R1 dissipates 25 mW (> 20 mW) and C1 charges to 5 V; step 1 drops to 25/6 V (17.36 mW).
+    let mut source = Component::new(Kind::StepVoltage, Point(-6, 0));
+    source.rotation = 1;
+    source.params = ComponentParams::StepVoltage {
+        initial_volts: 10.0,
+        final_volts: 0.0,
+        transition_seconds: 0.0,
+    };
+    let mut r1 = Component::new(Kind::Resistor, Point(0, -2));
+    r1.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: Some(0.02),
+        actual_ohms: None,
+    };
+    let mut r2 = Component::new(Kind::Resistor, Point(6, 0));
+    r2.rotation = 1;
+    r2.params = ComponentParams::Resistor {
+        ohms: 1000.0,
+        tolerance_percent: None,
+        power_watts: None,
+        actual_ohms: None,
+    };
+    let mut cap = Component::new(Kind::Capacitor, Point(10, 0));
+    cap.rotation = 1;
+    cap.params = ComponentParams::Capacitor { farads: 10e-6 };
+    let mut ground = Component::new(Kind::Ground, Point(0, 6));
+    ground.rotation = 1;
+
+    let circuit = Circuit {
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7], vec![8]],
+            wires: vec![[0, 2], [3, 4], [4, 6], [1, 8], [5, 8], [7, 8]],
+            ..Default::default()
+        },
+        components: vec![source, r1, r2, cap, ground],
+        wires: vec![
+            Wire(Point(-6, -2), Point(-2, -2)),
+            Wire(Point(2, -2), Point(6, -2)),
+            Wire(Point(6, -2), Point(10, -2)),
+            Wire(Point(-6, 2), Point(0, 4)),
+            Wire(Point(6, 2), Point(0, 4)),
+            Wire(Point(10, 2), Point(0, 4)),
+        ],
+    };
+
+    let mut state =
+        TransientState::with_initialization(&circuit, TransientInitialization::DcOperatingPoint)
+            .unwrap();
+    near(state.capacitor_voltage(3).unwrap(), 5.0);
+
+    let step1 = state
+        .step_backward_euler(&circuit, TransientConfig::new(1e-3).unwrap())
+        .unwrap();
+    near(step1.readings[3].voltage, 25.0 / 6.0);
+    near(step1.readings[1].resistor_power.unwrap(), 625.0 / 36_000.0);
+    assert!(step1.diagnostics.is_empty(), "{:?}", step1.diagnostics);
 }

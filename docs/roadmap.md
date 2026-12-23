@@ -6,35 +6,31 @@ This roadmap is a direction for incremental work, not a promise that every item 
 
 ## Versioning
 
-- **Shipped sequence (`0.0.1`–`0.0.20`):** Small incremental releases incrementing the patch number by one.
+- **Shipped sequence (`0.0.1`–`0.0.21`):** Small incremental releases incrementing the patch number by one.
 - **Candidate `0.1.0` (Linear Circuits Desktop):** Complete introductory linear DC, transient, and AC desktop simulator.
 - **Post-`0.1.0` tracks (`0.2.0`+ toward `1.0.0`):** Independent capability tracks (Nonlinear Electronics, Digital Logic, Power & Magnetics), keeping small `0.x.y` incremental releases along each track.
 - **Future version numbers live here only:** Outside this file, reference upcoming milestones by name rather than by speculative version numbers. Assign the next `0.x.y` number only when a milestone becomes the **Next release**.
 - **File formats vs. app versions:** Keep `.crtm` format versions (`v1`, `v2`, `v3`) decoupled from app version numbers (`0.0.x`, `0.1.0`, `1.0.0`).
 - **Release readiness:** Keep Cargo package versions, the user-facing version, and [version history](version.md) aligned. Keep unfinished features out of releases until behavior is defined, reviewed, checked, and saved-file compatibility is verified.
 
-## Shipped (`0.0.1`–`0.0.20`)
+## Shipped (`0.0.1`–`0.0.21`)
 
-Cirtam currently provides a native desktop editor, `.crtm` v3 persistence with mandatory explicit connections and typed component parameters, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
+Cirtam currently provides a native desktop editor, `.crtm` v3 persistence with mandatory explicit connections and typed component parameters, a linear DC operating-point solver (resistors with ratings and tolerance, independent DC voltage/current sources, ground, ideal voltmeters/ammeters), capacitors, step-voltage sources, explicit analysis selection (`Auto`, `DC Operating Point`, `Transient`), explicit transient initialization (`Start at zero` default and `Start from DC operating point` at `t = 0⁻`), and fixed-step Backward Euler transient solving in Timed and Live modes. Timed runs end at the requested time and thin full-span history to 4,096 samples. Live runs retain the latest 1,024 samples and support source edits only for DC analysis. Transient plots offer default component selection, Ground current handling, and hover `(t, value)` inspection. The saved RC reference example is `examples/rc-charge.crtm`. The `cirtam-inspect` interface remains DC-only. Solving is capped at 512 components and 2,048 wire segments. See [version history](version.md) for release details.
 
 ## Completed — extensible schema
 
 Version 0.0.19 replaces legacy connectivity inference and flat component fields with explicit node IDs and typed parameters. Only `.crtm` v3 is supported. See the [format specification](../spec/save-formats.md).
 
-## Completed — analysis selection and capacitor DC support
+## Completed — analysis selection and transient initialization
 
-Version 0.0.20 adds explicit DC Operating Point and Transient selection alongside the default Auto policy. Both analyses support Timed and Live runs. Desktop DC and the DC-only inspector treat [capacitors](../spec/capacitor.md) as open circuits and reject step sources. Transient still starts capacitors at 0 V.
+Version 0.0.20 adds explicit DC Operating Point and Transient selection alongside the default Auto policy, with open-circuit capacitor DC support across desktop DC and `cirtam-inspect`. Version 0.0.21 completes explicit transient initialization (`Start at zero` default and `Start from DC operating point` solving `t = 0⁻` with open-circuit capacitors and `StepVoltage.initial_volts`), applied consistently across Timed and Live runs while rejecting unsolvable operating points before starting a run.
 
 ## Upcoming milestones toward `0.1.0` (Linear Circuits Desktop)
 
 Each milestone below should ship as small, reviewable releases. Assign version numbers as each becomes next.
 
-### 3. Explicit analysis mode and transient initialization
-- **Completed in 0.0.20** — analysis selection and capacitor DC parity.
-- **Next release — explicit transient initialization.** Offer “Start at zero” and “Start from DC operating point”. For the pre-switch operating point at `t = 0⁻`, use `V_initial` for an instantaneous `StepVoltage`. This lets the reference RC circuit start at 0 V and charge when the source steps to 10 V.
-
 ### 4. Inductors, RL, Trapezoidal/Gear 2, and RLC damping
-- **Inductor model & DC behavior:** Ideal inductor spec, persistence, DC short-circuit behavior (joining ideal-branch loop checks), current-source/inductor cutset diagnostics, and capacitor/voltage-source `0 s` step-impulse warnings.
+- **Next release — inductor model & DC behavior:** Ideal inductor spec, persistence, DC short-circuit behavior (joining ideal-branch loop checks), current-source/inductor cutset diagnostics, and capacitor/voltage-source `0 s` step-impulse warnings.
 - **Backward Euler RL:** Inductor run-local state and simple RL step-response validation.
 - **Trapezoidal & Gear 2 integration:** Extend run-local transient state beyond a single prior voltage (prior current/derivative, multi-step history, and previous `dt` including shortened final steps); handle startup/discontinuities; validate against RC and RL references and choose the default integrator before RLC damping.
 - **RLC damping:** Validate underdamped, critically damped, and overdamped RLC responses using the updated integrator (not Backward Euler alone), and draw a zero baseline when traces cross zero.
@@ -48,7 +44,7 @@ Each milestone below should ship as small, reviewable releases. Assign version n
 - **Frequency sweep & Bode plots:** Log/linear sweep and magnitude/phase plots with shared axis gridlines and tick formatting reusable for transient plots.
 
 ### 7. Thinning-invariant measurements and `0.1.0` readiness
-- **Filter & step-response measurements:** Cutoff/gain from AC sweeps; rise time, overshoot, and settling time accumulated **online across every solved step** in runner/core (must produce identical results even when display history above 4,096 samples is thinned).
+- **Filter & step-response measurements:** Cutoff/gain from AC sweeps; rise time, overshoot, settling time, and latched peak/rating-overload checks accumulated **online across every solved step** (including pre-switch `t = 0⁻` initialization and `t > 0`) in runner/core (must produce identical results even when display history above 4,096 samples is thinned).
 - **`0.1.0` stabilization:** Usability and performance improvements from measured bottlenecks, broad regression and `.crtm` compatibility review, `cirtam-inspect` parity across supported `0.1.0` analyses, and packaging/diagnostics polish.
 
 ## Candidate `0.1.0` scope and post-`0.1.0` tracks
@@ -74,7 +70,7 @@ Split or revisit a milestone if it hits any of these architectural boundaries:
 
 - **Live transient edit safety:** Keep source edits blocked for transient runs until transient source editing is separately specified. Use `TransientState::time_seconds` as the single transient clock.
 - **File schema before new device families:** The v3 tagged parameter schema is in place. Review versioning when adding new component types.
-- **Explicit analysis mode and transient init:** Do not infer DC vs. Transient purely from component presence once capacitor DC solving and DC-biased circuits are needed, and evaluate `StepVoltage` at `V_initial` during `t = 0⁻` DC-op initialization.
+- **Explicit analysis mode and transient init:** In place as of `0.0.20`–`0.0.21`: analysis selection is explicit (`Auto`, `DC Operating Point`, `Transient`) and transient DC initialization evaluates `StepVoltage` at `initial_volts` during `t = 0⁻` with open-circuit capacitors.
 - **Multi-step integrator state:** Trapezoidal requires prior current/derivative plus discontinuity handling; Gear 2 requires two prior steps and previous `dt` (including shortened final steps).
 - **Symbolic/numeric split before sweeps and NR:** Separate topology and validation from numeric stamping before multi-point AC sweeps and multi-iteration Newton-Raphson solves.
 - **Thinning-invariant measurements:** Accumulate overshoot, rise time, settling time, and peaks online across every solved step—never from thinned `Snapshot::history`.

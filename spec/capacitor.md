@@ -9,7 +9,9 @@ capacitor. Cirtam 0.0.15 plots retained Timed transient samples, and Cirtam 0.0.
 adds the saved RC example circuit (`examples/rc-charge.crtm`), smart default
 trace selection with Ground current handling, transient current verification,
 and hover sample readout. Cirtam 0.0.18 also supports capacitors in desktop Live
-transient runs.
+transient runs, Cirtam 0.0.20 adds open-circuit capacitor DC solving, and Cirtam
+0.0.21 adds explicit transient initialization (**Start at zero** by default, or
+**Start from DC operating point**).
 
 ## Capacitance entry
 
@@ -58,14 +60,27 @@ Backward Euler. Note that supporting Trapezoidal and Gear 2 requires extending
 run-local transient state beyond a single prior voltage (prior
 current/derivative or multi-step history and previous step durations).
 
-Explicit transient initialization (“Start at zero” vs. “Start from DC operating
-point”) is scheduled in the [roadmap](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization)
-so existing zero-start circuits keep their electrical meaning while DC-biased
-circuits can start in steady state; user-defined per-capacitor starting voltages
-remain deferred. Connecting an ideal voltage source directly across an ideal
-capacitor on a `0 s` step yields a timestep-dependent Backward Euler impulse
-(`C × ΔV / dt`) rather than a topology diagnostic; explicit warning coverage
-is planned alongside inductors.
+Since Cirtam 0.0.21, transient runs support two explicit initialization modes:
+
+- **Start at zero (default):** every capacitor begins at `t = 0` with `0 V`
+  across its terminals.
+- **Start from DC operating point:** before starting the run, the core solves
+  the pre-switch DC operating point at `t = 0⁻` with ideal capacitors treated as
+  open circuits (`0 A`) and `StepVoltage` sources held at `initial_volts`. Each
+  capacitor starts at its solved signed terminal voltage difference
+  `V = V(terminal 1) − V(terminal 2)`. A successful pre-switch solve initializes
+  capacitor voltages only: non-fatal `t = 0⁻` diagnostics (such as resistor
+  power-rating violations or non-resistor power overflows) do not block startup
+  and are not retained once stepping begins, matching Cirtam's latest-step
+  diagnostic model. If the operating point cannot be solved
+  (for example, a floating DC node between two series capacitors or a singular
+  circuit), initialization fails with actionable diagnostics before the run
+  starts and leaves simulation state unchanged.
+
+User-defined per-capacitor starting voltages remain deferred. Connecting an
+ideal voltage source directly across an ideal capacitor on a `0 s` step yields a
+timestep-dependent Backward Euler impulse (`C × ΔV / dt`) rather than a topology
+diagnostic; explicit warning coverage is planned alongside inductors.
 
 ## Backward Euler companion
 
@@ -95,8 +110,10 @@ within the rating.
 
 ## Timed runs
 
-A desktop Timed run containing a capacitor creates one transient state at
-`t = 0` with 0 V across the capacitor and reuses it for the whole run. The
+A desktop Timed run containing a capacitor creates one transient state at `t = 0`
+initialized either to `0 V` (default) or to the solved `t = 0⁻` DC operating
+point before spawning the worker, and reuses that state for the whole run. Failed
+initialization rejects startup before any worker starts. The
 first reading is published after the first integration step, not at zero. Each
 step uses the configured timestep, shortened when necessary so the final step
 ends exactly at the requested end time; the shortened duration is passed to the
@@ -119,8 +136,10 @@ samples for both open and late save windows.
 
 ## Live runs
 
-Live runs use the same zero-voltage initial state and fixed-step Backward Euler
-integration. They advance at a target speed or as fast as possible until
+Live runs use the same selected transient initialization (`0 V` by default, or
+the pre-switch `t = 0⁻` DC operating point) and fixed-step Backward Euler
+integration. Failed initialization rejects startup before any worker starts.
+They advance at a target speed or as fast as possible until
 stopped or until a step fails. Wall-clock pacing and plot refresh are independent
 of the integration timestep. The plot keeps the latest 1,024 samples. Source
 edits during a run are available only in Live DC analysis.
@@ -144,8 +163,15 @@ and 0.5 ms. The corresponding Backward Euler capacitor voltages are 0.909091 V,
 the 2 ms and 2.5 ms samples, while the final readings stay the same because
 the earlier steps are still integrated.
 
-With the source held at 10 V, a DC operating-point solve should report
-10 V across the capacitor and 0 A through it.
+With the source held at 10 V, a DC operating-point solve reports 10 V across the
+capacitor and 0 A through it. Running that constant 10 V RC circuit in Transient
+with **Start from DC operating point** starts at 10 V and holds 10 V / 0 A on
+every step, while **Start at zero** charges from 0 V. With `dt = 1 ms` and
+`q = 10/11`, DC initialization also produces:
+
+- `0 → 10 V` step: starts at `0 V`; step 1 reads `10/11 ≈ 0.909091 V` (`+9.090909 mA`).
+- `5 → 10 V` step: starts at `5 V`; step 1 reads `60/11 ≈ 5.454545 V` (`+4.545455 mA`) and step `k` follows `10 − 5 × q^k`.
+- `10 → 0 V` step: starts at `10 V`; step 1 reads `100/11 ≈ 9.090909 V` (`−9.090909 mA`) and step `k` follows `10 × q^k`.
 
 ## Audit of decimal step boundaries
 

@@ -107,9 +107,12 @@ one time constant after the step is approximately `6.321 V`.
 
 A nonzero source transition time changes how quickly the source reaches its
 final level. It does not change or replace the capacitor's own starting voltage.
-Explicit transient initialization (“Start at zero” vs. “Start from DC operating
-point”) is scheduled in the [roadmap](../docs/roadmap.md#3-explicit-analysis-mode-and-transient-initialization);
-under DC-op initialization (`t = 0⁻`), an instantaneous step source evaluates
-to `V_initial` rather than `V_final` so a `0 → 10 V` step charges from `0 V`.
-User-defined capacitor starting voltages remain deferred as described in the
+Since Cirtam 0.0.21, transient runs offer **Start at zero** (default) and
+**Start from DC operating point**. Under DC operating-point initialization at
+`t = 0⁻`, every `StepVoltage` source evaluates to `initial_volts` (even when
+`transition_seconds = 0`), while ideal capacitors act as open circuits. Thus a
+`0 → 10 V` step initializes the capacitor at `0 V`, a `5 → 10 V` step starts at
+`5 V`, and a `10 → 0 V` step discharges from `10 V`. Standalone DC analysis and
+`cirtam-inspect` continue rejecting `StepVoltage` sources unchanged. User-defined
+capacitor starting voltages remain deferred as described in the
 [capacitor specification](capacitor.md).

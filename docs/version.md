@@ -2,6 +2,28 @@
 
 Completed updates are listed newest first.
 
+## 0.0.21 — Transient initialization
+
+- Added explicit transient initialization with **Start at zero** (default) and
+  **Start from DC operating point** in `cirtam-core`, the Simulation menu, and
+  Simulation settings.
+- DC initialization solves the pre-switch operating point at `t = 0⁻` with
+  capacitors treated as open circuits and `StepVoltage` sources held at
+  `initial_volts`, preserving signed capacitor polarity across single and
+  multi-capacitor circuits while keeping standalone DC `StepVoltage` rejection
+  unchanged.
+- Rejected unsolvable or floating-node DC operating points before starting a
+  Timed or Live run, leaving simulation state unchanged and surfacing actionable
+  component and wire diagnostics directly in Design mode.
+- Shown the session-only Initialization selector whenever Transient is selected
+  or resolved through Auto, preserved it across analysis switches, locked it
+  during active or paused runs, reset it to Start at zero on successful New and
+  Open, and kept `.crtm` v3 unchanged.
+- Verified constant 10 V steady state vs. zero-start charging, `0 → 10 V`,
+  `5 → 10 V`, `10 → 0 V`, and ramped RC responses against hand-calculated
+  Backward Euler references, reversed polarity, multi-capacitor circuits,
+  floating-node diagnostics, and Timed/Live pause/resume behavior.
+
 ## 0.0.20 — Analysis selection and capacitor DC support
 
 - Choose Auto (default), DC Operating Point or Transient in the toolbar,

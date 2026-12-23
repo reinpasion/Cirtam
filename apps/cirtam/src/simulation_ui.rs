@@ -1,6 +1,7 @@
 use crate::simulation::{Mode, Settings, Snapshot};
 use cirtam_core::analysis::{AnalysisKind, AnalysisPreference};
 use cirtam_core::circuit::{Circuit, Kind};
+use cirtam_core::transient::TransientInitialization;
 use eframe::egui::{self, pos2, vec2, Align2, FontId, Pos2, Stroke, StrokeKind};
 
 pub const ANALYSIS_OPTIONS: [AnalysisPreference; 3] = [
@@ -9,7 +10,33 @@ pub const ANALYSIS_OPTIONS: [AnalysisPreference; 3] = [
     AnalysisPreference::Transient,
 ];
 
+pub const TRANSIENT_INIT_OPTIONS: [TransientInitialization; 2] = [
+    TransientInitialization::Zero,
+    TransientInitialization::DcOperatingPoint,
+];
+
 pub const ACTIVE_RUN_ANALYSIS_BLOCKED_TIP: &str = "Stop the active simulation to change analysis.";
+pub const ACTIVE_RUN_INIT_BLOCKED_TIP: &str =
+    "Stop the active simulation to change initialization.";
+pub const TRANSIENT_INIT_TOOLTIP: &str = "Choose how capacitors start at t = 0.\n\
+• Start at zero: all capacitors begin uncharged at 0 V.\n\
+• Start from DC operating point: finds steady-state voltages before t = 0 (capacitors open-circuit, step sources at their initial voltage).";
+
+pub fn transient_initialization_label(init: TransientInitialization) -> &'static str {
+    match init {
+        TransientInitialization::Zero => "Start at zero",
+        TransientInitialization::DcOperatingPoint => "Start from DC operating point",
+    }
+}
+
+pub fn transient_initialization_tooltip(init: TransientInitialization) -> &'static str {
+    match init {
+        TransientInitialization::Zero => "Start every capacitor uncharged at 0 V (default).",
+        TransientInitialization::DcOperatingPoint => {
+            "Solve the pre-switch DC operating point at t = 0⁻ with capacitors open-circuited and step sources at their initial voltage."
+        }
+    }
+}
 
 pub fn analysis_kind_label(kind: AnalysisKind) -> &'static str {
     match kind {
@@ -49,7 +76,7 @@ pub fn analysis_preference_tooltip(
             "Finds steady-state DC voltages and currents. Ideal capacitors act as open circuits (0 A)."
         }
         AnalysisPreference::Transient => {
-            "Simulates how voltages and currents change over time, starting with 0 V across capacitors."
+            "Simulates how voltages and currents change over time from the selected capacitor initialization."
         }
     }
 }
@@ -100,6 +127,7 @@ pub fn settings(
     ui: &mut egui::Ui,
     settings: &mut Settings,
     selected_analysis: &mut AnalysisPreference,
+    selected_init: &mut TransientInitialization,
     auto_resolved: AnalysisKind,
     resolved: AnalysisKind,
     can_change_analysis: bool,
@@ -140,6 +168,29 @@ pub fn settings(
             ui.label(analysis_kind_label(resolved))
                 .on_hover_text(resolved_note);
             ui.end_row();
+
+            if resolved == AnalysisKind::Transient {
+                ui.label("Initialization")
+                    .on_hover_text(TRANSIENT_INIT_TOOLTIP);
+                ui.add_enabled_ui(can_change_analysis, |ui| {
+                    let current_label = transient_initialization_label(*selected_init);
+                    let combo = egui::ComboBox::from_id_salt("settings-transient-init")
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for option in TRANSIENT_INIT_OPTIONS {
+                                let label = transient_initialization_label(option);
+                                let tip = transient_initialization_tooltip(option);
+                                ui.selectable_value(selected_init, option, label)
+                                    .on_hover_text(tip);
+                            }
+                        });
+                    combo
+                        .response
+                        .on_hover_text(TRANSIENT_INIT_TOOLTIP)
+                        .on_disabled_hover_text(ACTIVE_RUN_INIT_BLOCKED_TIP);
+                });
+                ui.end_row();
+            }
 
             ui.label("Run mode");
             let mode_combo = egui::ComboBox::from_id_salt("settings-run-mode")
@@ -543,12 +594,14 @@ mod tests {
                     ..Settings::default()
                 };
                 let mut selected = sampling.analysis;
+                let mut selected_init = sampling.transient_init;
                 let output = ctx.run(egui::RawInput::default(), |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         settings(
                             ui,
                             &mut sampling,
                             &mut selected,
+                            &mut selected_init,
                             AnalysisKind::DcOperatingPoint,
                             AnalysisKind::DcOperatingPoint,
                             true,
@@ -594,8 +647,10 @@ mod tests {
             speed: 0.25,
             unlimited: false,
             analysis: AnalysisPreference::Auto,
+            transient_init: TransientInitialization::Zero,
         };
         let mut selected = sampling.analysis;
+        let mut selected_init = sampling.transient_init;
 
         // Timed + DC shows Timed controls, hides Live controls, and uses DC timestep text.
         let timed_dc = ctx.run(egui::RawInput::default(), |ctx| {
@@ -604,6 +659,7 @@ mod tests {
                     ui,
                     &mut sampling,
                     &mut selected,
+                    &mut selected_init,
                     AnalysisKind::DcOperatingPoint,
                     AnalysisKind::DcOperatingPoint,
                     true,
@@ -612,6 +668,7 @@ mod tests {
         });
         assert!(has_text(&timed_dc, "Auto (DC)"));
         assert!(has_text(&timed_dc, "DC Operating Point"));
+        assert!(!has_text(&timed_dc, "Initialization"));
         assert!(has_text(&timed_dc, "End time"));
         assert!(has_text(&timed_dc, "Save results from"));
         assert!(!has_text(&timed_dc, "Live pacing"));
@@ -626,6 +683,7 @@ mod tests {
                     ui,
                     &mut sampling,
                     &mut selected,
+                    &mut selected_init,
                     AnalysisKind::Transient,
                     AnalysisKind::Transient,
                     true,
@@ -634,6 +692,8 @@ mod tests {
         });
         assert!(has_text(&live_transient, "Auto (Transient)"));
         assert!(has_text(&live_transient, "Transient"));
+        assert!(has_text(&live_transient, "Initialization"));
+        assert!(has_text(&live_transient, "Start at zero"));
         assert!(has_text(&live_transient, "Live pacing"));
         assert!(has_text(&live_transient, "Target speed"));
         assert!(!has_text(&live_transient, "End time"));
@@ -649,6 +709,7 @@ mod tests {
                     ui,
                     &mut sampling,
                     &mut selected,
+                    &mut selected_init,
                     AnalysisKind::Transient,
                     AnalysisKind::Transient,
                     true,
@@ -656,6 +717,84 @@ mod tests {
             });
         });
         assert_eq!((sampling.speed, sampling.unlimited), (0.25, false));
+    }
+
+    #[test]
+    fn initialization_selector_visibility_preservation_and_tooltips() {
+        let has_text = |output: &egui::FullOutput, needle: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text.contains(needle)
+                )
+            })
+        };
+
+        assert!(TRANSIENT_INIT_TOOLTIP.contains("Start at zero"));
+        assert!(TRANSIENT_INIT_TOOLTIP.contains("Start from DC operating point"));
+        assert!(!analysis_preference_tooltip(
+            AnalysisPreference::Transient,
+            AnalysisKind::Transient
+        )
+        .contains("0 V"));
+
+        let ctx = egui::Context::default();
+        let mut sampling = Settings::default();
+        let mut selected_analysis = AnalysisPreference::Auto;
+        let mut selected_init = TransientInitialization::DcOperatingPoint;
+
+        // Visible when Auto resolves to Transient.
+        let auto_transient = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected_analysis,
+                    &mut selected_init,
+                    AnalysisKind::Transient,
+                    AnalysisKind::Transient,
+                    true,
+                )
+            });
+        });
+        assert!(has_text(&auto_transient, "Initialization"));
+        assert!(has_text(&auto_transient, "Start from DC operating point"));
+
+        // Hidden when DC Operating Point is selected, while keeping selected_init intact.
+        selected_analysis = AnalysisPreference::DcOperatingPoint;
+        let manual_dc = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected_analysis,
+                    &mut selected_init,
+                    AnalysisKind::Transient,
+                    AnalysisKind::DcOperatingPoint,
+                    true,
+                )
+            });
+        });
+        assert!(!has_text(&manual_dc, "Initialization"));
+        assert_eq!(selected_init, TransientInitialization::DcOperatingPoint);
+
+        // Visible again when manual Transient is selected even for a DC-only circuit.
+        selected_analysis = AnalysisPreference::Transient;
+        let manual_transient = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                settings(
+                    ui,
+                    &mut sampling,
+                    &mut selected_analysis,
+                    &mut selected_init,
+                    AnalysisKind::DcOperatingPoint,
+                    AnalysisKind::Transient,
+                    false,
+                )
+            });
+        });
+        assert!(has_text(&manual_transient, "Initialization"));
+        assert!(has_text(&manual_transient, "Start from DC operating point"));
     }
 
     #[test]

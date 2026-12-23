@@ -1,10 +1,11 @@
 use crate::{
-    simulation::{self, Run, Sample, Settings, State},
+    simulation::{self, Run, Sample, Settings, StartError, State},
     simulation_ui,
     wiring::{self, Target, Transform},
 };
 use cirtam_core::analysis::{AnalysisKind, AnalysisPreference};
 use cirtam_core::topology::Node;
+use cirtam_core::transient::TransientInitialization;
 use cirtam_core::{
     circuit::{Circuit, Component, ComponentParams, Kind, Point},
     diagnostics::{Diagnostic, Location, Severity},
@@ -20,6 +21,7 @@ use std::{
 };
 
 const CIRCUIT_CLIPBOARD_MARKER: &str = "Cirtam circuit selection";
+const INIT_FAILED_NOTICE: &str = "Transient DC initialization failed. See Diagnostics.";
 const EDITOR_HISTORY_LIMIT: usize = 100;
 /// Fraction of full strength for unavailable toolbar icons.
 pub(crate) const DIM: f32 = 0.45;
@@ -77,6 +79,7 @@ pub struct Editor {
     pub route_corners: Vec<Point>,
     clipboard: Option<(Circuit, ClipboardAction)>,
     simulation: Simulation,
+    startup_diagnostics: Vec<Diagnostic>,
     sampling: Settings,
     trace: simulation_ui::TraceSelection,
     cpu: crate::telemetry::CpuUsage,
@@ -117,6 +120,7 @@ impl Default for Editor {
             selection: HashSet::new(),
             tool: Tool::Select,
             simulation: Simulation::Design,
+            startup_diagnostics: Vec::new(),
             sampling: Settings::default(),
             trace: simulation_ui::TraceSelection::default(),
             cpu: Default::default(),
@@ -168,8 +172,16 @@ impl Editor {
         Ok(())
     }
 
+    fn clear_startup_diagnostics(&mut self) {
+        self.startup_diagnostics.clear();
+        if self.notice == INIT_FAILED_NOTICE {
+            self.notice.clear();
+        }
+    }
+
     fn record_change(&mut self, old: Circuit) {
         if self.circuit != old {
+            self.clear_startup_diagnostics();
             self.view.last_value_click = None;
             Self::push_snapshot(&mut self.undo, old);
             self.redo.clear();
@@ -196,6 +208,7 @@ impl Editor {
     }
 
     fn clear_interaction(&mut self) {
+        self.clear_startup_diagnostics();
         self.selection.clear();
         self.tool = Tool::Select;
         self.route_corners.clear();
@@ -247,7 +260,23 @@ impl Editor {
             return false;
         }
         self.sampling.analysis = preference;
+        self.clear_startup_diagnostics();
         // Clear finished simulation results and timing without touching schematic, undo, or unsaved state.
+        if !self.design() {
+            self.simulation = Simulation::Design;
+            self.trace = simulation_ui::TraceSelection::default();
+            self.details = None;
+        }
+        self.last_solve = None;
+        true
+    }
+
+    pub(crate) fn set_transient_initialization(&mut self, init: TransientInitialization) -> bool {
+        if !self.can_change_analysis() || self.sampling.transient_init == init {
+            return false;
+        }
+        self.sampling.transient_init = init;
+        self.clear_startup_diagnostics();
         if !self.design() {
             self.simulation = Simulation::Design;
             self.trace = simulation_ui::TraceSelection::default();
@@ -283,7 +312,14 @@ impl Editor {
                 }
                 self.simulation = Simulation::Active(run);
             }
-            Err(error) => self.notice = error,
+            Err(StartError::Settings(error)) => {
+                self.startup_diagnostics.clear();
+                self.notice = error;
+            }
+            Err(StartError::Initialization(diagnostics)) => {
+                self.startup_diagnostics = diagnostics;
+                self.notice = INIT_FAILED_NOTICE.into();
+            }
         }
     }
 
@@ -312,8 +348,10 @@ impl Editor {
     }
 
     pub fn current_diagnostics(&self) -> &[Diagnostic] {
-        self.active_run()
-            .map_or(&[], |run| run.snapshot.diagnostics.as_slice())
+        match &self.simulation {
+            Simulation::Active(run) => run.snapshot.diagnostics.as_slice(),
+            Simulation::Design => self.startup_diagnostics.as_slice(),
+        }
     }
 
     fn stop(&mut self) {
@@ -747,6 +785,7 @@ impl Editor {
         self.undo.clear();
         self.redo.clear();
         self.sampling.analysis = AnalysisPreference::Auto;
+        self.sampling.transient_init = TransientInitialization::Zero;
         self.last_solve = None;
         self.clear_interaction();
         self.view = Default::default();
@@ -1015,6 +1054,27 @@ impl Editor {
                             }
                         }
                     });
+                    let displayed_analysis = self
+                        .active_run()
+                        .map_or_else(|| self.resolved_analysis(), |run| run.snapshot.analysis);
+                    if displayed_analysis == AnalysisKind::Transient {
+                        ui.separator();
+                        ui.label(egui::RichText::new("Initialization").weak())
+                            .on_hover_text(simulation_ui::TRANSIENT_INIT_TOOLTIP);
+                        ui.add_enabled_ui(self.can_change_analysis(), |ui| {
+                            for option in simulation_ui::TRANSIENT_INIT_OPTIONS {
+                                let label = simulation_ui::transient_initialization_label(option);
+                                let tip = simulation_ui::transient_initialization_tooltip(option);
+                                let response = checked_menu_item(ui, label, self.sampling.transient_init == option)
+                                    .on_hover_text(tip)
+                                    .on_disabled_hover_text(simulation_ui::ACTIVE_RUN_INIT_BLOCKED_TIP);
+                                if response.clicked() {
+                                    self.set_transient_initialization(option);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
                     ui.separator();
                     ui.label(egui::RichText::new("Run mode").weak());
                     ui.add_enabled_ui(self.design(), |ui| {
@@ -1199,17 +1259,21 @@ impl Editor {
                             ui.strong(severity);
                             let label = match diagnostic.location {
                                 Some(Location::Component(index)) => {
-                                    let part = &self.circuit.components[index];
-                                    if part.label.is_empty() {
-                                        format!("{} #{}", part.kind().name(), index + 1)
-                                    } else {
-                                        format!(
-                                            "{} #{} ({})",
-                                            part.kind().name(),
-                                            index + 1,
-                                            part.label
-                                        )
-                                    }
+                                    self.circuit.components.get(index).map_or_else(
+                                        || format!("Component #{}", index + 1),
+                                        |part| {
+                                            if part.label.is_empty() {
+                                                format!("{} #{}", part.kind().name(), index + 1)
+                                            } else {
+                                                format!(
+                                                    "{} #{} ({})",
+                                                    part.kind().name(),
+                                                    index + 1,
+                                                    part.label
+                                                )
+                                            }
+                                        },
+                                    )
                                 }
                                 Some(Location::Wire(index)) => format!("Wire #{}", index + 1),
                                 None => "Circuit".into(),
@@ -1229,14 +1293,17 @@ impl Editor {
         if let Some(location) = focus {
             match location {
                 Location::Component(index) => {
-                    self.view.center_on(self.circuit.components[index].at)
+                    if let Some(part) = self.circuit.components.get(index) {
+                        self.view.center_on(part.at);
+                    }
                 }
                 Location::Wire(index) => {
-                    let wire = self.circuit.wires[index];
-                    self.view.center_on(Point(
-                        (wire.0 .0 + wire.1 .0) / 2,
-                        (wire.0 .1 + wire.1 .1) / 2,
-                    ));
+                    if let Some(wire) = self.circuit.wires.get(index) {
+                        self.view.center_on(Point(
+                            (wire.0 .0 + wire.1 .0) / 2,
+                            (wire.0 .1 + wire.1 .1) / 2,
+                        ));
+                    }
                 }
             }
         }
@@ -1350,6 +1417,7 @@ impl Editor {
         let resolved = self.resolved_analysis();
         let can_change_analysis = self.can_change_analysis();
         let mut selected_analysis = self.sampling.analysis;
+        let mut selected_init = self.sampling.transient_init;
         egui::Window::new("Simulation settings")
             .open(&mut open)
             .collapsible(false)
@@ -1359,6 +1427,7 @@ impl Editor {
                     ui,
                     &mut self.sampling,
                     &mut selected_analysis,
+                    &mut selected_init,
                     auto_resolved,
                     resolved,
                     can_change_analysis,
@@ -1367,6 +1436,9 @@ impl Editor {
         self.settings_open = open;
         if selected_analysis != self.sampling.analysis {
             self.set_analysis_preference(selected_analysis);
+        }
+        if selected_init != self.sampling.transient_init {
+            self.set_transient_initialization(selected_init);
         }
     }
 
@@ -4675,5 +4747,353 @@ mod interaction_tests {
             };
             assert_eq!(actual.to_bits(), sampled_ohms.to_bits());
         }
+    }
+
+    fn series_capacitors_floating_midpoint() -> Circuit {
+        use cirtam_core::circuit::Wire;
+        use cirtam_core::topology::Connections;
+
+        let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+        source.rotation = 1;
+        source.params = ComponentParams::Voltage { volts: 10.0 };
+        let mut c1 = Component::new(Kind::Capacitor, Point(0, -2));
+        c1.params = ComponentParams::Capacitor { farads: 10e-6 };
+        let mut c2 = Component::new(Kind::Capacitor, Point(6, 0));
+        c2.rotation = 1;
+        c2.params = ComponentParams::Capacitor { farads: 10e-6 };
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+
+        Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                ..Default::default()
+            },
+            components: vec![source, c1, c2, ground],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        }
+    }
+
+    #[test]
+    fn transient_initialization_setting_persists_across_analysis_locks_on_runs_and_resets_on_new_open(
+    ) {
+        let ctx = egui::Context::default();
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let encoded_before = persistence::encode(&rc).unwrap();
+        let mut editor = Editor {
+            circuit: rc.clone(),
+            saved: rc.clone(),
+            ..Editor::default()
+        };
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::Zero
+        );
+
+        // Open Simulation settings on Auto (Transient): Initialization selector is visible and defaults to Start at zero.
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Settings…");
+        assert!(editor.settings_open);
+        let settings_frame = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&settings_frame, "Initialization"));
+        assert!(shows_text(&settings_frame, "Start at zero"));
+
+        // Choose "Start from DC operating point" via Settings ComboBox without touching circuit or v3 serialization.
+        click_text(&mut editor, &ctx, "Start at zero");
+        click_text(&mut editor, &ctx, "Start from DC operating point");
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        assert_eq!(editor.circuit, rc);
+        assert_eq!(editor.saved, editor.circuit);
+        assert!(editor.undo.is_empty());
+        assert_eq!(
+            persistence::encode(&editor.circuit).unwrap(),
+            encoded_before
+        );
+
+        // Switch Analysis to DC Operating Point: Initialization hides, preference stays preserved.
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        let dc_settings = frame(&mut editor, &ctx, vec![]);
+        assert!(!shows_text(&dc_settings, "Initialization"));
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+
+        // Switch back to Auto (Transient) and manual Transient: selector returns with DC init preserved.
+        assert!(editor.set_analysis_preference(AnalysisPreference::Auto));
+        let back_auto = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&back_auto, "Initialization"));
+        assert!(shows_text(&back_auto, "Start from DC operating point"));
+        assert!(editor.set_analysis_preference(AnalysisPreference::Transient));
+        let back_manual = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&back_manual, "Initialization"));
+        assert!(shows_text(&back_manual, "Start from DC operating point"));
+
+        // Running and Paused runs block changes to transient initialization and close Settings.
+        editor.sampling.mode = simulation::Mode::Live;
+        editor.sampling.timestep = 1e-3;
+        editor.sampling.speed = 0.05;
+        editor.run();
+        let _ = frame(&mut editor, &ctx, vec![]);
+        assert!(!editor.settings_open);
+        assert!(!editor.set_transient_initialization(TransientInitialization::Zero));
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
+        if let Simulation::Active(run) = &mut editor.simulation {
+            run.pause();
+        }
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Paused);
+        assert!(!editor.set_transient_initialization(TransientInitialization::Zero));
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        editor.stop();
+
+        // Failed Open preserves initialization; successful Open and New reset it to Start at zero.
+        let valid_path = temp_crtm_path("init-open-ok");
+        let bad_path = temp_crtm_path("init-open-bad");
+        std::fs::write(
+            &valid_path,
+            include_str!("../../../examples/rc-charge.crtm"),
+        )
+        .unwrap();
+        std::fs::write(&bad_path, "{ not valid json").unwrap();
+
+        editor.load_document(Some(bad_path.clone()));
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+
+        editor.load_document(Some(valid_path.clone()));
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::Zero
+        );
+
+        assert!(editor.set_transient_initialization(TransientInitialization::DcOperatingPoint));
+        editor.load_document(None);
+        assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::Zero
+        );
+
+        let _ = std::fs::remove_file(valid_path);
+        let _ = std::fs::remove_file(bad_path);
+    }
+
+    #[test]
+    fn failed_dc_initialization_never_starts_a_run_preserves_state_and_shows_diagnostics() {
+        let ctx = egui::Context::default();
+        let floating = series_capacitors_floating_midpoint();
+        let mut editor = Editor {
+            circuit: floating.clone(),
+            saved: floating,
+            sampling: Settings {
+                transient_init: TransientInitialization::DcOperatingPoint,
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 2e-3,
+                ..Settings::default()
+            },
+            last_solve: Some((AnalysisKind::Transient, Duration::from_millis(3))),
+            ..Editor::default()
+        };
+
+        editor.run();
+        assert!(editor.design());
+        assert!(editor.active_run().is_none());
+        assert!(editor.latest_sample().is_none());
+        assert!(editor.solution().is_none());
+        assert_eq!(
+            editor.last_solve,
+            Some((AnalysisKind::Transient, Duration::from_millis(3)))
+        );
+        assert!(editor.notice.contains("Transient DC initialization failed"));
+        assert!(editor.current_diagnostics().iter().any(|d| {
+            d.severity == Severity::Serious
+                && d.location == Some(Location::Component(1))
+                && d.message
+                    .contains("floating during DC operating-point initialization")
+        }));
+
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let out = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&out, "Diagnostics"));
+        assert!(shows_text(&out, "Capacitor #2"));
+        assert!(out.shapes.iter().any(|shape| matches!(
+            &shape.shape,
+            egui::Shape::Text(text)
+                if text
+                    .galley
+                    .job
+                    .text
+                    .contains("floating during DC operating-point initialization")
+        )));
+        assert!(!shows_text(&out, "Transient samples"));
+
+        // Switching to Start at zero clears startup diagnostics and the failure notice, and lets the run complete.
+        assert!(editor.set_transient_initialization(TransientInitialization::Zero));
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.notice.is_empty());
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        assert!(!editor.design());
+        assert!((editor.latest_sample().unwrap().solution.readings[1].voltage - 5.0).abs() < 1e-12);
+
+        // Escape, analysis changes, and circuit edits also clear the failure notice without touching unrelated notices.
+        editor.stop();
+        assert!(editor.set_transient_initialization(TransientInitialization::DcOperatingPoint));
+        editor.run();
+        assert_eq!(editor.notice, INIT_FAILED_NOTICE);
+        let _ = frame(&mut editor, &ctx, vec![key(Key::Escape)]);
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.notice.is_empty());
+
+        editor.run();
+        assert_eq!(editor.notice, INIT_FAILED_NOTICE);
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.notice.is_empty());
+
+        assert!(editor.set_analysis_preference(AnalysisPreference::Auto));
+        editor.run();
+        assert_eq!(editor.notice, INIT_FAILED_NOTICE);
+        editor.change(|c| c.components[0].label = "Vsrc".into());
+        assert!(editor.current_diagnostics().is_empty());
+        assert!(editor.notice.is_empty());
+
+        editor.run();
+        assert_eq!(editor.notice, INIT_FAILED_NOTICE);
+        editor.notice = "Saved circuit.crtm".into();
+        assert!(editor.set_transient_initialization(TransientInitialization::Zero));
+        assert!(editor.current_diagnostics().is_empty());
+        assert_eq!(editor.notice, "Saved circuit.crtm");
+    }
+
+    #[test]
+    fn simulation_menu_exposes_transient_initialization_after_completed_and_failed_runs() {
+        let ctx = egui::Context::default();
+        let rc = persistence::decode(include_str!("../../../examples/rc-charge.crtm")).unwrap();
+        let mut editor = Editor {
+            circuit: rc.clone(),
+            saved: rc.clone(),
+            sampling: Settings {
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 2e-3,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+
+        // Completed Timed transient run: Initialization is available in Simulation menu.
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        editor.notice = "Keep unrelated notice".into();
+        assert!(editor.last_solve.is_some());
+
+        // Reselecting the current initialization keeps completed results intact.
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Start at zero");
+        assert!(!editor.design());
+        assert!(editor.latest_sample().is_some());
+        assert!(editor.last_solve.is_some());
+
+        // Switching to Start from DC operating point clears completed run/plot/details/timing and returns to Design.
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Start from DC operating point");
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        assert!(editor.design());
+        assert!(editor.latest_sample().is_none());
+        assert!(editor.details.is_none());
+        assert!(editor.last_solve.is_none());
+        assert_eq!(editor.notice, "Keep unrelated notice");
+        assert_eq!(editor.circuit, rc);
+        assert!(editor.undo.is_empty());
+
+        // Running and Paused Live runs keep Initialization disabled in Simulation menu.
+        editor.sampling.mode = simulation::Mode::Live;
+        editor.sampling.speed = 0.05;
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Start at zero");
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        assert!(!editor.design());
+        click_text(&mut editor, &ctx, "Simulation");
+
+        if let Simulation::Active(run) = &mut editor.simulation {
+            run.pause();
+        }
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Paused);
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Start at zero");
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        assert!(!editor.design());
+        click_text(&mut editor, &ctx, "Simulation");
+        editor.stop();
+
+        // Failed worker transient run (Start at zero on singular resistor): menu switch clears failure to Design.
+        let mut singular = rc;
+        singular.components[1].params = ComponentParams::Resistor {
+            ohms: f64::MIN_POSITIVE,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
+        editor.circuit = singular.clone();
+        editor.saved = singular;
+        editor.sampling = Settings {
+            mode: simulation::Mode::Timed,
+            timestep: 1e-3,
+            end: 2e-3,
+            transient_init: TransientInitialization::Zero,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Failed);
+        assert!(!editor.current_diagnostics().is_empty());
+
+        click_text(&mut editor, &ctx, "Simulation");
+        click_text(&mut editor, &ctx, "Start from DC operating point");
+        assert_eq!(
+            editor.sampling.transient_init,
+            TransientInitialization::DcOperatingPoint
+        );
+        assert!(editor.design());
+        assert!(editor.current_diagnostics().is_empty());
+
+        // DC-resolved circuit hides Initialization in the Simulation menu.
+        let divider = persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap();
+        editor.circuit = divider.clone();
+        editor.saved = divider;
+        let menu = click_text(&mut editor, &ctx, "Simulation");
+        assert!(!shows_text(&menu, "Initialization"));
     }
 }

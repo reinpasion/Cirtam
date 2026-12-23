@@ -3,7 +3,7 @@ use cirtam_core::{
     circuit::{Circuit, Kind},
     diagnostics::Diagnostic,
     solver::{self, Solution},
-    transient::{TransientConfig, TransientState},
+    transient::{TransientConfig, TransientInitialization, TransientState},
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -30,6 +30,7 @@ pub enum Mode {
 
 pub struct Settings {
     pub analysis: AnalysisPreference,
+    pub transient_init: TransientInitialization,
     pub mode: Mode,
     pub timestep: f64,
     pub end: f64,
@@ -42,6 +43,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             analysis: AnalysisPreference::Auto,
+            transient_init: TransientInitialization::Zero,
             mode: Mode::Timed,
             timestep: 1e-3,
             end: 1.0,
@@ -253,6 +255,12 @@ pub fn is_live_source(kind: Kind) -> bool {
     matches!(kind, Kind::Voltage | Kind::Current)
 }
 
+#[derive(Debug)]
+pub enum StartError {
+    Settings(String),
+    Initialization(Vec<Diagnostic>),
+}
+
 pub struct Run {
     commands: Sender<Command>,
     mailbox: Arc<Mutex<Mailbox>>,
@@ -267,16 +275,25 @@ impl Run {
         circuit: Circuit,
         analysis: AnalysisKind,
         settings: &Settings,
-    ) -> Result<Self, String> {
-        let schedule = Schedule::new(settings)?;
+    ) -> Result<Self, StartError> {
+        let schedule = Schedule::new(settings).map_err(StartError::Settings)?;
+        let initial_state = match analysis {
+            AnalysisKind::DcOperatingPoint => None,
+            AnalysisKind::Transient => Some(
+                TransientState::with_initialization(&circuit, settings.transient_init)
+                    .map_err(StartError::Initialization)?,
+            ),
+        };
         let component_kinds = circuit.components.iter().map(|part| part.kind()).collect();
         let (commands, rx) = mpsc::channel();
         let mailbox = Arc::new(Mutex::new(Mailbox::default()));
         let output = Arc::clone(&mailbox);
         thread::Builder::new()
             .name("cirtam-sampler".into())
-            .spawn(move || worker(circuit, analysis, schedule, rx, output))
-            .map_err(|error| format!("Could not start the simulation worker: {error}"))?;
+            .spawn(move || worker(circuit, analysis, initial_state, schedule, rx, output))
+            .map_err(|error| {
+                StartError::Settings(format!("Could not start the simulation worker: {error}"))
+            })?;
         Ok(Self {
             commands,
             mailbox,
@@ -564,6 +581,7 @@ enum Runner {
 fn worker(
     circuit: Circuit,
     analysis: AnalysisKind,
+    initial_state: Option<TransientState>,
     schedule: Schedule,
     commands: Receiver<Command>,
     mailbox: Arc<Mutex<Mailbox>>,
@@ -586,13 +604,10 @@ fn worker(
             circuit,
             cached: None,
         },
-        AnalysisKind::Transient => {
-            let state = TransientState::initial(&circuit);
-            Runner::Transient {
-                circuit: Arc::new(circuit),
-                state,
-            }
-        }
+        AnalysisKind::Transient => Runner::Transient {
+            circuit: Arc::new(circuit),
+            state: initial_state.expect("transient runs require initialized state"),
+        },
     };
     let mut publisher = Publisher {
         mailbox,
@@ -759,7 +774,7 @@ mod tests {
     use cirtam_core::circuit::ComponentParams;
     use cirtam_core::persistence;
 
-    fn start_run(circuit: Circuit, settings: &Settings) -> Result<Run, String> {
+    fn start_run(circuit: Circuit, settings: &Settings) -> Result<Run, StartError> {
         let analysis = settings.analysis.resolve(&circuit);
         Run::start(circuit, analysis, settings)
     }
@@ -2103,6 +2118,216 @@ mod tests {
         assert!(
             (latest.solution.readings[3].current.unwrap() - expected.readings[3].current.unwrap())
                 .abs()
+                < 1e-12
+        );
+    }
+
+    fn series_capacitors_floating_midpoint() -> Circuit {
+        use cirtam_core::circuit::{Component, Point, Wire};
+        use cirtam_core::topology::Connections;
+
+        let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+        source.rotation = 1;
+        source.params = ComponentParams::Voltage { volts: 10.0 };
+        let mut c1 = Component::new(Kind::Capacitor, Point(0, -2));
+        c1.params = ComponentParams::Capacitor { farads: 10e-6 };
+        let mut c2 = Component::new(Kind::Capacitor, Point(6, 0));
+        c2.rotation = 1;
+        c2.params = ComponentParams::Capacitor { farads: 10e-6 };
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+
+        Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                ..Default::default()
+            },
+            components: vec![source, c1, c2, ground],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        }
+    }
+
+    #[test]
+    fn default_settings_use_zero_transient_initialization() {
+        let settings = Settings::default();
+        assert_eq!(settings.transient_init, TransientInitialization::Zero);
+    }
+
+    #[test]
+    fn transient_dc_init_applies_consistently_to_timed_and_live_runs_with_pause_resume_and_history()
+    {
+        // 1. Constant 10 V RC: Zero init charges from 0 V; DC init holds 10 V, 0 A in Timed (with save window) & Live.
+        let constant_rc = dc_rc_reference();
+        let zero_settings = Settings {
+            mode: Mode::Timed,
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut zero_run = start_run(constant_rc.clone(), &zero_settings).unwrap();
+        await_snapshot(&mut zero_run, |snapshot| snapshot.state == State::Completed);
+        assert!(
+            (zero_run.snapshot.history[0].solution.readings[2].voltage - 10.0 / 11.0).abs() < 1e-12
+        );
+
+        for save_from in [0.0, 1.5e-3] {
+            let dc_timed = Settings {
+                transient_init: TransientInitialization::DcOperatingPoint,
+                save_from,
+                ..zero_settings
+            };
+            let mut run = start_run(constant_rc.clone(), &dc_timed).unwrap();
+            await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+            assert_eq!(run.snapshot.analysis, AnalysisKind::Transient);
+            assert!(run.snapshot.diagnostics.is_empty());
+            assert_eq!(
+                run.snapshot.history.len(),
+                if save_from == 0.0 { 3 } else { 2 }
+            );
+            for sample in &run.snapshot.history {
+                assert!((sample.solution.readings[2].voltage - 10.0).abs() < 1e-12);
+                assert!(sample.solution.readings[2].current.unwrap().abs() < 1e-12);
+            }
+        }
+
+        // 2. Step 10 -> 0 V discharge: exact Backward Euler recurrence in Timed (with shortened final step) & Live.
+        let mut discharge = rc_reference();
+        discharge.components[0].params = ComponentParams::StepVoltage {
+            initial_volts: 10.0,
+            final_volts: 0.0,
+            transition_seconds: 0.0,
+        };
+        let timed_discharge = Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: Mode::Timed,
+            timestep: 1e-3,
+            end: 2.5e-3,
+            save_from: 0.0,
+            ..Settings::default()
+        };
+        let mut run = start_run(discharge.clone(), &timed_discharge).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+        let expected_v = [100.0 / 11.0, 1000.0 / 121.0, (1000.0 / 121.0) / 1.05];
+        assert_eq!(run.snapshot.history.len(), 3);
+        for (sample, expected) in run.snapshot.history.iter().zip(expected_v) {
+            assert!((sample.solution.readings[2].voltage - expected).abs() < 1e-12);
+            assert!(sample.solution.readings[2].current.unwrap() < 0.0);
+        }
+
+        // Live discharge with pause/resume and external Settings mutation after start.
+        let mut live_settings = Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: Mode::Live,
+            timestep: 1e-3,
+            speed: 0.02,
+            ..Settings::default()
+        };
+        let mut live = start_run(discharge, &live_settings).unwrap();
+        live_settings.transient_init = TransientInitialization::Zero;
+        assert_eq!(live_settings.transient_init, TransientInitialization::Zero);
+
+        await_snapshot(&mut live, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step >= 2)
+        });
+        live.pause();
+        await_snapshot(&mut live, |snapshot| snapshot.state == State::Paused);
+        let paused_step = live.snapshot.latest.as_ref().unwrap().step;
+        let paused_v = live.snapshot.latest.as_ref().unwrap().solution.readings[2].voltage;
+        let q: f64 = 10.0 / 11.0;
+        assert!((paused_v - 10.0 * q.powi(paused_step as i32)).abs() < 1e-12);
+
+        live.resume();
+        await_snapshot(&mut live, |snapshot| {
+            snapshot
+                .latest
+                .as_ref()
+                .is_some_and(|sample| sample.step > paused_step)
+        });
+        let resumed = live.snapshot.latest.as_ref().unwrap();
+        assert!(
+            (resumed.solution.readings[2].voltage - 10.0 * q.powi(resumed.step as i32)).abs()
+                < 1e-12
+        );
+        assert!(resumed.solution.readings[2].voltage < paused_v);
+        assert!(!live.snapshot.history.is_empty());
+
+        // 3. Step 5 -> 10 V bias in Timed DC init.
+        let mut step_5_to_10 = rc_reference();
+        step_5_to_10.components[0].params = ComponentParams::StepVoltage {
+            initial_volts: 5.0,
+            final_volts: 10.0,
+            transition_seconds: 0.0,
+        };
+        let mut biased = start_run(step_5_to_10, &timed_discharge).unwrap();
+        await_snapshot(&mut biased, |snapshot| snapshot.state == State::Completed);
+        assert!(
+            (biased.snapshot.history[0].solution.readings[2].voltage - 60.0 / 11.0).abs() < 1e-12
+        );
+        assert!(
+            (biased.snapshot.history[1].solution.readings[2].voltage - 710.0 / 121.0).abs() < 1e-12
+        );
+    }
+
+    #[test]
+    fn failed_dc_initialization_rejects_before_starting_timed_live_and_zero_end_runs() {
+        use cirtam_core::diagnostics::{Location, Severity};
+
+        let floating = series_capacitors_floating_midpoint();
+        for (mode, end) in [(Mode::Timed, 2e-3), (Mode::Timed, 0.0), (Mode::Live, 1.0)] {
+            let settings = Settings {
+                transient_init: TransientInitialization::DcOperatingPoint,
+                mode,
+                timestep: 1e-3,
+                end,
+                ..Settings::default()
+            };
+            let error = match start_run(floating.clone(), &settings) {
+                Ok(_) => panic!("floating DC circuit must fail before starting a run"),
+                Err(error) => error,
+            };
+            let StartError::Initialization(diagnostics) = error else {
+                panic!("expected initialization error, got {error:?}");
+            };
+            assert!(
+                diagnostics.iter().any(|d| {
+                    d.severity == Severity::Serious
+                        && d.location == Some(Location::Component(1))
+                        && d.message.contains("floating")
+                }),
+                "{diagnostics:?}"
+            );
+            assert!(
+                diagnostics.iter().any(|d| {
+                    d.severity == Severity::Serious
+                        && d.location == Some(Location::Wire(1))
+                        && d.message.contains("floating")
+                }),
+                "{diagnostics:?}"
+            );
+        }
+
+        // The same circuit starts and completes normally with Start at zero.
+        let zero_settings = Settings {
+            transient_init: TransientInitialization::Zero,
+            mode: Mode::Timed,
+            timestep: 1e-3,
+            end: 1e-3,
+            ..Settings::default()
+        };
+        let mut run = start_run(floating, &zero_settings).unwrap();
+        await_snapshot(&mut run, |snapshot| snapshot.state == State::Completed);
+        assert!(
+            (run.snapshot.latest.as_ref().unwrap().solution.readings[1].voltage - 5.0).abs()
                 < 1e-12
         );
     }

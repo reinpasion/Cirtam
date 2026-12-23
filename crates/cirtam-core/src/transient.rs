@@ -7,6 +7,17 @@ use crate::circuit::{Circuit, ComponentParams, Kind};
 use crate::diagnostics::{Diagnostic, Location};
 use crate::solver::{self, Solution};
 
+/// How capacitor voltages are initialized at `t = 0` before the first transient step.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransientInitialization {
+    /// Start every capacitor uncharged at 0 V (default).
+    #[default]
+    Zero,
+    /// Solve the pre-switch DC operating point at `t = 0⁻` with capacitors open-circuited
+    /// and `StepVoltage` sources evaluated at `initial_volts`.
+    DcOperatingPoint,
+}
+
 /// Validated duration of a transient step, in seconds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TransientConfig {
@@ -26,7 +37,8 @@ impl TransientConfig {
     }
 }
 
-/// Per-run transient state. A new run starts at `t = 0` with 0 V across each capacitor.
+/// Per-run transient state. Starts at `t = 0` with capacitor voltages initialized
+/// according to the selected `TransientInitialization` (`0 V` by default).
 ///
 /// Capacitor history is keyed by the zero-based index in the run circuit's
 /// `Circuit::components`. Keep the component order fixed for the run.
@@ -50,6 +62,45 @@ impl TransientState {
                 .map(|component| (component.kind() == Kind::Capacitor).then_some(0.0))
                 .collect(),
         }
+    }
+
+    /// Creates a transient state at `t = 0` using the requested initialization mode.
+    ///
+    /// - [`TransientInitialization::Zero`] starts every capacitor at `0 V`.
+    /// - [`TransientInitialization::DcOperatingPoint`] solves the pre-switch DC
+    ///   operating point at `t = 0⁻` (capacitors open-circuited, `StepVoltage` held at
+    ///   `initial_volts`) and initializes each capacitor from `V(terminal 1) - V(terminal 2)`.
+    ///   Non-fatal diagnostics from a successful pre-switch solve (such as resistor
+    ///   overloads or non-resistor power overflows) do not block startup and are not
+    ///   retained after stepping begins, matching latest-step diagnostic semantics.
+    ///
+    /// Returns `Err(diagnostics)` without constructing a state if DC initialization fails.
+    pub fn with_initialization(
+        circuit: &Circuit,
+        initialization: TransientInitialization,
+    ) -> Result<Self, Vec<Diagnostic>> {
+        match initialization {
+            TransientInitialization::Zero => Ok(Self::initial(circuit)),
+            TransientInitialization::DcOperatingPoint => Self::from_dc_operating_point(circuit),
+        }
+    }
+
+    fn from_dc_operating_point(circuit: &Circuit) -> Result<Self, Vec<Diagnostic>> {
+        let solution = solver::solve_linear(circuit, solver::SolveMode::TransientPreSwitchDc)?;
+        let mut state = Self::initial(circuit);
+        for (index, (component, reading)) in circuit
+            .components
+            .iter()
+            .zip(&solution.readings)
+            .enumerate()
+        {
+            if component.kind() == Kind::Capacitor {
+                state
+                    .commit_capacitor_voltage(index, reading.voltage)
+                    .map_err(|error| vec![error])?;
+            }
+        }
+        Ok(state)
     }
 
     /// Returns the previous voltage (terminal 1 minus terminal 2) for a capacitor.
@@ -127,7 +178,7 @@ impl TransientState {
             config,
             evaluation_time: next_time,
         };
-        let solution = solver::solve_linear(circuit, Some(step))?;
+        let solution = solver::solve_linear(circuit, solver::SolveMode::TransientStep(step))?;
         let mut next_state = self.clone();
         for (index, (component, reading)) in circuit
             .components
