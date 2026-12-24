@@ -2,6 +2,57 @@
 
 Completed updates are listed newest first.
 
+## 0.0.22 — Inductors, RL simulation, and schematic editing
+
+- **Inductor component and configurable modeling:** Added two-terminal `Inductor`
+  (`10 mH` default) with optional internal series `winding_ohms` (preserving
+  explicit `0 Ω` distinctly from a blank ideal winding) and optional
+  `rated_amperes` diagnostics (non-blocking, never clamping current or
+  destroying the component), documented in [spec/inductor.md](../spec/inductor.md).
+- **DC operating point & Backward Euler RL transient:** Implemented branch-variable
+  MNA solving for ideal zero-voltage and non-ideal resistive DC inductors (joining
+  ideal-branch loop checks when $R_w = 0$) and Backward Euler transient integration
+  (`v[n+1] = (L/h + R_w) i[n+1] − (L/h) i[n]`) with atomic commit/rollback,
+  shortened final timesteps, and mixed RLC support across Timed and Live runs.
+- **Transient initialization & impulse diagnostics:** Extended both **Start at
+  zero** (`0 V` / `0 A`) and **Start from DC operating point** ($t = 0^-$ solved
+  capacitor voltages and inductor currents) to inductors. Added run-retained
+  `t = 0` warnings for solvable `I-L` cutsets and `V-C` loops with incompatible
+  initial conditions while continuing to block unsolvable topologies, including
+  overflow-safe magnitude checks on extreme sources.
+- **Analysis selection, results UI & `cirtam-inspect`:** Updated **Auto** to
+  select Transient when a circuit contains a capacitor, inductor, or step
+  voltage source. Added inductor Details measurements (terminal voltage, branch
+  current, signed terminal power, stored magnetic energy, configured winding
+  loss, and rated-current status), defaulted Transient plot traces to **Current**
+  for inductors and **Voltage** for capacitors on component switches, and
+  extended DC-only `cirtam-inspect` (CLI and MCP) with additive
+  `stored_energy_joules` and optional `winding_power_watts` JSON fields (`null`
+  with diagnostics on derived overflow).
+- **Standardized editing, auto labeling & schematic text appearance:**
+  Standardized component Details panels across all component families with
+  descriptive labels, tooltips, uniform SI formatting, and **Additional
+  properties** grouping. Added automatic `R1`, `C1`, `L1`, `V1`, `I1`, `VM1`,
+  `A1` numbering with unique labels on Copy/Paste, synthesized bold labels with
+  regular-weight SI values, rotation-aware horizontal/vertical placement,
+  independent manual label/value dragging (stored as component-relative grid
+  offsets that rotate with the symbol), and per-component **Appearance**
+  visibility and reset controls that never alter electrical behavior.
+- **Reference circuits:** Added [examples/rl-charge.crtm](../examples/rl-charge.crtm)
+  (`0 → 10 V`, `100 Ω`, `1 H`, `A1`, `VM1`, $\tau = 10\,\text{ms}$) and
+  [examples/rlc-series.crtm](../examples/rlc-series.crtm) (`0 → 10 V`, `100 Ω`,
+  `1 H`, `100 µF`, `A1`, `VM1`, $\zeta = 0.5$), verified against independent
+  analytical and Backward Euler references (`1 ms` and `0.1 ms` timesteps).
+- **Compatibility & known limitations:** Retained `.crtm` v3 with direct
+  serialization of `Inductor` parameters and omitted-at-default `appearance`
+  metadata; older Cirtam releases cannot open files containing inductors or
+  `appearance`. Backward Euler introduces artificial numerical damping on
+  oscillatory circuits (Trapezoidal/Gear 2 and full RLC damping characterization
+  remain future milestones); step-1 impulse peaks depend on timestep; pure
+  current-source-only inductive nodes hit the linear pivot limit above
+  $R_{\text{eff}} = 10^{13}\,\Omega$; `cirtam-inspect` stays DC-only; and
+  persistent $t = 0^-$ overload summaries stay deferred to Milestone 7.
+
 ## 0.0.21 — Transient initialization
 
 - Added explicit transient initialization with **Start at zero** (default) and

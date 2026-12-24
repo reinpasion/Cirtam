@@ -9,9 +9,11 @@ capacitor. Cirtam 0.0.15 plots retained Timed transient samples, and Cirtam 0.0.
 adds the saved RC example circuit (`examples/rc-charge.crtm`), smart default
 trace selection with Ground current handling, transient current verification,
 and hover sample readout. Cirtam 0.0.18 also supports capacitors in desktop Live
-transient runs, Cirtam 0.0.20 adds open-circuit capacitor DC solving, and Cirtam
+transient runs, Cirtam 0.0.20 adds open-circuit capacitor DC solving, Cirtam
 0.0.21 adds explicit transient initialization (**Start at zero** by default, or
-**Start from DC operating point**).
+**Start from DC operating point**), and Cirtam 0.0.22 adds run-retained `t = 0`
+voltage-source/capacitor (`V-C`) loop impulse warnings alongside inductors and
+mixed RLC transient support ([examples/rlc-series.crtm](../examples/rlc-series.crtm)).
 
 ## Capacitance entry
 
@@ -39,9 +41,9 @@ this rule. Capacitance must still be positive and finite. A solved capacitor
 reports 0 W. For example, two series capacitors with no other connection
 at their midpoint leave that voltage undetermined in DC.
 
-**Auto** selects Transient when a capacitor is present. To inspect the
-DC solution of the reference circuit, replace the step source with a
-constant 10 V source and select DC Operating Point.
+**Auto** selects Transient when a capacitor, inductor, or step voltage source is
+present. To inspect the DC solution of the reference circuit, replace the step
+source with a constant 10 V source and select DC Operating Point.
 
 ## First transient case
 
@@ -54,7 +56,7 @@ across its terminals and advance using fixed-step Backward Euler.
 
 Trapezoidal and Gear 2 integration are planned successors before RLC damping
 validation, because Backward Euler introduces artificial numerical damping on
-oscillatory circuits (see the [inductor and integrator roadmap](../docs/roadmap.md#4-inductors-rl-trapezoidalgear-2-and-rlc-damping)).
+oscillatory circuits (see the [Milestone 4 roadmap](../docs/roadmap.md#4-inductors-rl-spst-switching-trapezoidalgear-2-and-rlc-damping)).
 Validate each separately against reference circuits before switching from
 Backward Euler. Note that supporting Trapezoidal and Gear 2 requires extending
 run-local transient state beyond a single prior voltage (prior
@@ -77,10 +79,13 @@ Since Cirtam 0.0.21, transient runs support two explicit initialization modes:
   circuit), initialization fails with actionable diagnostics before the run
   starts and leaves simulation state unchanged.
 
-User-defined per-capacitor starting voltages remain deferred. Connecting an
-ideal voltage source directly across an ideal capacitor on a `0 s` step yields a
-timestep-dependent Backward Euler impulse (`C × ΔV / dt`) rather than a topology
-diagnostic; explicit warning coverage is planned alongside inductors.
+User-defined per-capacitor starting voltages and additional physical capacitor
+properties (such as ESR or voltage rating) remain future work. Since Cirtam
+0.0.22, connecting ideal voltage sources directly across capacitors with an
+incompatible `t = 0` voltage (such as a `0 s` step across a `0 V` capacitor)
+remains solvable with a Backward Euler spike (`C × ΔV / dt`) and emits a
+run-retained warning explaining that the step-1 peak depends on the timestep and
+is not a reliable physical peak measurement.
 
 ## Backward Euler companion
 

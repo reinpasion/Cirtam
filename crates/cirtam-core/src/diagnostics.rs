@@ -10,7 +10,7 @@ pub enum Location {
     Wire(usize),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Diagnostic {
     pub severity: Severity,
     pub location: Option<Location>,

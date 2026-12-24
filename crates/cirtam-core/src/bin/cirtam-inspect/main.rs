@@ -61,12 +61,20 @@ fn inspect(path: &Path) -> Result<Value, String> {
                 .iter()
                 .enumerate()
                 .map(|(component, reading)| {
-                    json!({
+                    let mut entry = json!({
                         "component_index": component,
                         "voltage_volts": reading.voltage,
                         "current_amps": reading.current,
                         "power_watts": reading.power().filter(|power| power.is_finite())
-                    })
+                    });
+                    if let Some(energy) = reading.inductor_energy {
+                        entry["stored_energy_joules"] = json!(energy.is_finite().then_some(energy));
+                    }
+                    if let Some(winding_power) = reading.inductor_winding_power {
+                        entry["winding_power_watts"] =
+                            json!(winding_power.is_finite().then_some(winding_power));
+                    }
+                    entry
                 })
                 .collect();
             (json!(readings), solution.diagnostics)

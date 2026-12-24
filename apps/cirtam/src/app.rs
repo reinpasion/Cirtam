@@ -60,7 +60,11 @@ pub enum Simulation {
     Active(Run),
 }
 
+#[derive(Default)]
 pub struct Details {
+    hide_label: bool,
+    hide_value: bool,
+    reset_positions: bool,
     index: usize,
     label: String,
     value: String,
@@ -68,6 +72,8 @@ pub struct Details {
     transition_time: String,
     power_rating: String,
     tolerance: String,
+    winding_resistance: String,
+    rated_current: String,
     focus_value: bool,
     error: Option<String>,
 }
@@ -368,72 +374,80 @@ impl Editor {
             .map_or(&self.circuit.components[index], |sample| {
                 &sample.circuit.components[index]
             });
-        let (value, final_voltage, transition_time, power_rating, tolerance) = match c.params {
+        let kind = c.kind();
+        let format_value = |value: f64| {
+            if self.design() {
+                format_si_lossless(value, kind.unit().unwrap_or_default(), |input| {
+                    kind.parse_value(input)
+                })
+            } else {
+                value.to_string()
+            }
+        };
+        let mut draft = Details {
+            hide_label: c.appearance.hide_label,
+            hide_value: c.appearance.hide_value,
+            index,
+            label: c.label.clone(),
+            focus_value,
+            ..Default::default()
+        };
+        match c.params {
             ComponentParams::Resistor {
                 ohms,
                 tolerance_percent,
                 power_watts,
                 ..
-            } => (
-                ohms.to_string(),
-                String::new(),
-                String::new(),
-                power_watts.map(|v| v.to_string()).unwrap_or_default(),
-                tolerance_percent.map(|v| v.to_string()).unwrap_or_default(),
-            ),
-            ComponentParams::Capacitor { farads } => (
-                farads.to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
-            ComponentParams::Voltage { volts } => (
-                volts.to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            } => {
+                draft.value = format_value(ohms);
+                if let Some(watts) = power_watts {
+                    draft.power_rating =
+                        format_si_lossless(watts, "W", cirtam_core::circuit::parse_power_rating);
+                }
+                if let Some(percent) = tolerance_percent {
+                    draft.tolerance = format!("{percent} %");
+                }
+            }
+            ComponentParams::Capacitor { farads } => draft.value = format_value(farads),
+            ComponentParams::Inductor {
+                henries,
+                winding_ohms,
+                rated_amperes,
+            } => {
+                draft.value = format_value(henries);
+                if let Some(ohms) = winding_ohms {
+                    draft.winding_resistance = format_si_lossless(ohms, "Ω", |input| {
+                        cirtam_core::circuit::parse_optional_winding_resistance(input)
+                            .and_then(|value| value.ok_or_else(String::new))
+                    });
+                }
+                if let Some(amps) = rated_amperes {
+                    draft.rated_current = format_si_lossless(amps, "A", |input| {
+                        cirtam_core::circuit::parse_optional_rated_current(input)
+                            .and_then(|value| value.ok_or_else(String::new))
+                    });
+                }
+            }
+            ComponentParams::Voltage { volts } => draft.value = format_value(volts),
+            ComponentParams::Current { amperes } => draft.value = format_value(amperes),
             ComponentParams::StepVoltage {
                 initial_volts,
                 final_volts,
                 transition_seconds,
-            } => (
-                initial_volts.to_string(),
-                final_volts.to_string(),
-                transition_seconds.to_string(),
-                String::new(),
-                String::new(),
-            ),
-            ComponentParams::Current { amperes } => (
-                amperes.to_string(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
+            } => {
+                draft.value = format_value(initial_volts);
+                draft.final_voltage = format_value(final_volts);
+                draft.transition_time = format_si_lossless(
+                    transition_seconds,
+                    "s",
+                    cirtam_core::circuit::parse_seconds,
+                );
+            }
             ComponentParams::Ground {}
             | ComponentParams::Voltmeter {}
-            | ComponentParams::Ammeter {} => (
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-            ),
-        };
-        self.details = Some(Details {
-            index,
-            label: c.label.clone(),
-            value,
-            final_voltage,
-            transition_time,
-            power_rating,
-            tolerance,
-            focus_value,
-            error: None,
-        });
+            | ComponentParams::Ammeter {} => {}
+        }
+        self.details = Some(draft);
     }
 
     fn details_window(&mut self, ctx: &egui::Context) {
@@ -446,7 +460,12 @@ impl Editor {
         let mut apply = false;
         let mut cancel = false;
         let mut queue_source = false;
-        egui::Window::new(kind.name())
+        let title = if !c.label.trim().is_empty() {
+            format!("{} — {}", kind.name(), c.label)
+        } else {
+            kind.name().to_owned()
+        };
+        egui::Window::new(title)
             .id(egui::Id::new("component-details"))
             .default_pos(ctx.available_rect().right_top() + egui::vec2(-295.0, 24.0))
             .open(&mut open)
@@ -454,90 +473,46 @@ impl Editor {
             .default_width(2.0 * DETAIL_COLUMN + 24.0)
             .show(ctx, |ui| {
                 if self.design() {
-                    egui::Grid::new("details-label").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
-                        ui.label("Label");
-                        ui.text_edit_singleline(&mut details.label);
-                        ui.end_row();
-                    });
-                    if kind == Kind::StepVoltage {
-                        egui::Grid::new("details-step").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
-                        for (label, field, unit) in [
-                            ("Initial voltage", &mut details.value, "V"),
-                            ("Final voltage", &mut details.final_voltage, "V"),
-                            ("Transition time", &mut details.transition_time, "s"),
-                        ] {
-                            ui.label(label);
-                            ui.horizontal(|ui| {
-                                let input = ui.add(
-                                    egui::TextEdit::singleline(field)
-                                        .font(egui::TextStyle::Monospace),
-                                );
-                                if details.focus_value && label == "Initial voltage" {
-                                    input.request_focus();
-                                    details.focus_value = false;
-                                }
-                                apply |=
-                                    input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                ui.monospace(unit);
-                            });
-                            ui.end_row();
-                        }
-                        });
-                        ui.label(
-                            "The source changes linearly from the initial to the final voltage.",
-                        );
-                    } else if let Some(unit) = kind.unit() {
-                        egui::Grid::new("details-value").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
-                            ui.label(if kind == Kind::Capacitor { "Capacitance" } else { "Value" });
-                            ui.horizontal(|ui| {
-                            let input = ui.add(
-                                egui::TextEdit::singleline(&mut details.value)
-                                    .font(egui::TextStyle::Monospace),
-                            );
-                            if details.focus_value {
-                                input.request_focus();
-                                details.focus_value = false;
-                            }
-                            apply |= input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                            ui.monospace(unit);
-                            });
-                            ui.end_row();
-                        });
-                    }
-                    if kind == Kind::Resistor {
-                        egui::Grid::new("details-rating").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
-                        for (label, field, unit) in [
-                            ("Power rating", &mut details.power_rating, "W"),
-                            ("Tolerance", &mut details.tolerance, "±%"),
-                        ] {
-                            ui.label(label);
-                            ui.horizontal(|ui| {
-                                let input = ui.add(
-                                    egui::TextEdit::singleline(field)
-                                        .hint_text("Unspecified")
-                                        .font(egui::TextStyle::Monospace),
-                                );
-                                apply |=
-                                    input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                                ui.monospace(unit);
-                            });
-                            ui.end_row();
-                        }
-                        });
-                        ui.label("Changing nominal resistance or tolerance samples a new actual resistance.");
-                    }
+                    apply = edit_component_fields(ui, kind, &mut details);
+                    ui.add_space(6.0);
+                    ui.strong("Appearance");
                     ui.horizontal(|ui| {
-                        apply |= ui.button("Apply").clicked();
-                        cancel = ui.button("Cancel").clicked();
+                        let mut label = !details.hide_label;
+                        ui.checkbox(&mut label, "Show label");
+                        details.hide_label = !label;
+                        if kind != Kind::Ground {
+                            let mut value = !details.hide_value;
+                            ui.checkbox(&mut value, "Show value");
+                            details.hide_value = !value;
+                        }
                     });
+                    if ui
+                        .add_enabled(
+                            !details.reset_positions
+                                && (c.appearance.label_offset.is_some()
+                                    || c.appearance.value_offset.is_some()),
+                            egui::Button::new("Reset text positions"),
+                        )
+                        .clicked()
+                    {
+                        details.reset_positions = true;
+                    }
                     if let Some(error) = &details.error {
                         ui.colored_label(ui.visuals().error_fg_color, error);
                     }
+                    ui.horizontal(|ui| {
+                        cancel = ui.button("Cancel").clicked();
+                        apply |= ui.button("Apply").clicked();
+                    });
                 } else {
-                    if self.active_run().is_some_and(Run::can_edit_sources) && simulation::is_live_source(kind) {
+                    if self.active_run().is_some_and(Run::can_edit_sources)
+                        && simulation::is_live_source(kind)
+                    {
                         ui.horizontal(|ui| {
                             ui.label("Live source value");
-                            ui.add(egui::TextEdit::singleline(&mut details.value).desired_width(90.0));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut details.value).desired_width(90.0),
+                            );
                             ui.label(kind.unit().unwrap_or(""));
                         });
                         queue_source = ui.button("Queue for next step").clicked();
@@ -545,7 +520,9 @@ impl Editor {
                             ui.colored_label(ui.visuals().error_fg_color, error);
                         }
                     }
-                    let failed = self.active_run().is_some_and(|run| run.snapshot.state == State::Failed);
+                    let failed = self
+                        .active_run()
+                        .is_some_and(|run| run.snapshot.state == State::Failed);
                     let analysis = self
                         .active_run()
                         .map_or_else(|| self.resolved_analysis(), |run| run.snapshot.analysis);
@@ -564,38 +541,52 @@ impl Editor {
                     };
                     let c = &sample.circuit.components[details.index];
                     let solution = &sample.solution;
-                    let label = if failed { "Last good reading" } else { "Reading" };
+                    let label = if failed {
+                        "Last good reading"
+                    } else {
+                        "Reading"
+                    };
                     ui.monospace(format!("{label} at {:.9} s", sample.time));
                     if let Some(value) = c.params.live_dc_source_value() {
-                        ui.label(format!("Applied source value  {} {}", display_metric(value), kind.unit().unwrap_or("")));
-                    }
-                    if !c.label.is_empty() {
-                        ui.label(&c.label);
+                        ui.label(format!(
+                            "Applied source value  {} {}",
+                            display_metric(value),
+                            kind.unit().unwrap_or("")
+                        ));
                     }
                     let reading = solution.readings[details.index];
-                    detail_row(ui, "Voltage", format!("{} V", display_number(reading.voltage)));
-                    if let Some(current) = reading.current {
-                        detail_row(ui, "Current", format!("{} A", display_number(current)));
-                        let power = reading.power().expect("current implies defined power");
-                        let label = match (analysis, kind == Kind::Resistor) {
-                            (AnalysisKind::DcOperatingPoint, true) => "DC dissipation",
-                            (AnalysisKind::DcOperatingPoint, false) => "DC power",
-                            (AnalysisKind::Transient, true) => "Transient dissipation",
-                            (AnalysisKind::Transient, false) => "Transient power",
-                        };
-                        let value = if power.is_finite() {
-                            format!("{} W", display_number(power))
-                        } else {
-                            "Out of range".into()
-                        };
-                        detail_row(ui, label, value)
-                        .on_hover_text("Positive power is absorbed. Negative power is delivered.");
-                        if let Some(power) = reading.resistor_power {
-                            show_resistor_results(ui, c, power);
-                        }
-                        ui.label("Positive current flows from terminal 1 to terminal 2.");
+                    if kind == Kind::Inductor {
+                        show_inductor_results(ui, c, reading);
                     } else {
-                        ui.label("Current and power are undefined at the ground reference.");
+                        detail_row(
+                            ui,
+                            "Voltage",
+                            format!("{} V", display_number(reading.voltage)),
+                        );
+                        if let Some(current) = reading.current {
+                            detail_row(ui, "Current", format!("{} A", display_number(current)));
+                            let power = reading.power().expect("current implies defined power");
+                            let label = match (analysis, kind == Kind::Resistor) {
+                                (AnalysisKind::DcOperatingPoint, true) => "DC dissipation",
+                                (AnalysisKind::DcOperatingPoint, false) => "DC power",
+                                (AnalysisKind::Transient, true) => "Transient dissipation",
+                                (AnalysisKind::Transient, false) => "Transient power",
+                            };
+                            let value = if power.is_finite() {
+                                format!("{} W", display_number(power))
+                            } else {
+                                "Out of range".into()
+                            };
+                            detail_row(ui, label, value).on_hover_text(
+                                "Positive power is absorbed. Negative power is delivered.",
+                            );
+                            if let Some(power) = reading.resistor_power {
+                                show_resistor_results(ui, c, power);
+                            }
+                            ui.label("Positive current flows from terminal 1 to terminal 2.");
+                        } else {
+                            ui.label("Current and power are undefined at the ground reference.");
+                        }
                     }
                 }
                 match kind {
@@ -636,6 +627,12 @@ impl Editor {
         let candidate = (|| -> Result<Component, String> {
             let mut updated = component.clone();
             updated.label.clone_from(&details.label);
+            updated.appearance.hide_label = details.hide_label;
+            updated.appearance.hide_value = details.hide_value;
+            if details.reset_positions {
+                updated.appearance.label_offset = None;
+                updated.appearance.value_offset = None;
+            }
             match updated.params {
                 ComponentParams::StepVoltage { .. } => {
                     let initial_volts = kind.parse_value(&details.value)?;
@@ -650,8 +647,10 @@ impl Editor {
                 }
                 ComponentParams::Resistor { .. } => {
                     let ohms = kind.parse_value(&details.value)?;
-                    let power_watts = optional_rating(&details.power_rating, "Power rating")?;
-                    let tolerance_percent = optional_rating(&details.tolerance, "Tolerance")?;
+                    let power_watts = (!details.power_rating.trim().is_empty())
+                        .then(|| cirtam_core::circuit::parse_power_rating(&details.power_rating))
+                        .transpose()?;
+                    let tolerance_percent = parse_tolerance(&details.tolerance)?;
                     crate::resistance::edit_resistor(
                         &mut updated,
                         ohms,
@@ -662,6 +661,24 @@ impl Editor {
                 ComponentParams::Capacitor { .. } => {
                     updated.params = ComponentParams::Capacitor {
                         farads: kind.parse_value(&details.value)?,
+                    };
+                }
+                ComponentParams::Inductor { .. } => {
+                    let henries = kind.parse_value(&details.value)?;
+                    let winding_ohms = cirtam_core::circuit::parse_optional_winding_resistance(
+                        &details.winding_resistance,
+                    )?;
+                    let rated_amperes =
+                        cirtam_core::circuit::parse_optional_rated_current(&details.rated_current)?;
+                    ComponentParams::validate_inductor_settings(
+                        henries,
+                        winding_ohms,
+                        rated_amperes,
+                    )?;
+                    updated.params = ComponentParams::Inductor {
+                        henries,
+                        winding_ohms,
+                        rated_amperes,
                     };
                 }
                 ComponentParams::Voltage { .. } => {
@@ -863,7 +880,10 @@ impl Editor {
     fn shortcuts(&mut self, ctx: &egui::Context) {
         if self.other_keyboard_focus(ctx)
             || self.pending.is_some()
-            || matches!(self.view.drag, Some(crate::canvas::Drag::Segment { .. }))
+            || matches!(
+                self.view.drag,
+                Some(crate::canvas::Drag::Segment { .. } | crate::canvas::Drag::Text { .. })
+            )
             || ctx.memory(|memory| memory.any_popup_open())
         {
             return;
@@ -1163,9 +1183,25 @@ impl Editor {
         let mut pasted = self.circuit.clone();
         let first_component = pasted.components.len();
         let result = wiring::paste(&mut pasted, copy).and_then(|items| {
-            if *action == ClipboardAction::Copy {
-                for component in &mut pasted.components[first_component..] {
+            let mut used_labels: HashSet<String> = pasted.components[..first_component]
+                .iter()
+                .filter(|c| !c.label.is_empty())
+                .map(|c| c.label.clone())
+                .collect();
+            for component in &mut pasted.components[first_component..] {
+                if *action == ClipboardAction::Copy {
                     crate::resistance::resample(component)?;
+                }
+                if let Some(prefix) = label_prefix(component.kind()) {
+                    if is_auto_label(prefix, &component.label)
+                        && (*action == ClipboardAction::Copy
+                            || used_labels.contains(&component.label))
+                    {
+                        component.label = next_label(prefix, &used_labels);
+                    }
+                }
+                if !component.label.is_empty() {
+                    used_labels.insert(component.label.clone());
                 }
             }
             Ok(items)
@@ -1200,7 +1236,10 @@ impl Editor {
                 ui.add(egui::TextEdit::singleline(&mut self.search).hint_text("Search components"));
                 let query = self.search.trim().to_lowercase();
                 for (category, kinds) in [
-                    ("Passives", &[Kind::Resistor, Kind::Capacitor][..]),
+                    (
+                        "Passives",
+                        &[Kind::Resistor, Kind::Capacitor, Kind::Inductor][..],
+                    ),
                     (
                         "Sources",
                         &[Kind::Voltage, Kind::StepVoltage, Kind::Current][..],
@@ -1552,15 +1591,215 @@ impl eframe::App for Editor {
     }
 }
 
-fn optional_rating(input: &str, name: &str) -> Result<Option<f64>, String> {
+fn label_prefix(kind: Kind) -> Option<&'static str> {
+    Some(match kind {
+        Kind::Resistor => "R",
+        Kind::Capacitor => "C",
+        Kind::Inductor => "L",
+        Kind::Voltage | Kind::StepVoltage => "V",
+        Kind::Current => "I",
+        Kind::Ammeter => "A",
+        Kind::Voltmeter => "VM",
+        Kind::Ground => return None,
+    })
+}
+
+pub(crate) fn placement_label(circuit: &Circuit, kind: Kind) -> String {
+    let Some(prefix) = label_prefix(kind) else {
+        return String::new();
+    };
+    let used = circuit.components.iter().map(|c| c.label.clone()).collect();
+    next_label(prefix, &used)
+}
+
+fn next_label(prefix: &str, used: &HashSet<String>) -> String {
+    let mut n = 1_usize;
+    loop {
+        let candidate = format!("{prefix}{n}");
+        if !used.contains(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+fn is_auto_label(prefix: &str, label: &str) -> bool {
+    let Some(digits) = label.strip_prefix(prefix) else {
+        return false;
+    };
+    !digits.is_empty()
+        && !digits.starts_with('0')
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits.parse::<usize>().is_ok()
+}
+
+fn format_si_lossless(
+    value: f64,
+    unit: &str,
+    parse: impl Fn(&str) -> Result<f64, String>,
+) -> String {
+    if !value.is_finite() {
+        return value.to_string();
+    }
+    if value == 0.0 {
+        return if unit.is_empty() {
+            "0".into()
+        } else {
+            format!("0 {unit}")
+        };
+    }
+    let magnitude = value.abs();
+    if (1e-12..1e12).contains(&magnitude) {
+        let (scale, prefix) = [
+            (1e9, "G"),
+            (1e6, "M"),
+            (1e3, "k"),
+            (1.0, ""),
+            (1e-3, "m"),
+            (1e-6, "µ"),
+            (1e-9, "n"),
+            (1e-12, "p"),
+        ]
+        .into_iter()
+        .find(|&(scale, _)| magnitude >= scale)
+        .unwrap_or((1.0, ""));
+        let scaled = value / scale;
+        let make_label = |num: &str| {
+            if prefix.is_empty() && unit.is_empty() {
+                num.to_owned()
+            } else {
+                format!("{num} {prefix}{unit}")
+            }
+        };
+        for decimals in 0..=12 {
+            let raw = format!("{scaled:.decimals$}");
+            let trimmed = if decimals > 0 {
+                raw.trim_end_matches('0').trim_end_matches('.')
+            } else {
+                raw.as_str()
+            };
+            let candidate = make_label(trimmed);
+            if parse(&candidate).is_ok_and(|parsed| parsed.to_bits() == value.to_bits()) {
+                return candidate;
+            }
+        }
+        let exact_scaled = make_label(&scaled.to_string());
+        if parse(&exact_scaled).is_ok_and(|parsed| parsed.to_bits() == value.to_bits()) {
+            return exact_scaled;
+        }
+    }
+    if !unit.is_empty() {
+        let with_unit = format!("{value} {unit}");
+        if parse(&with_unit).is_ok_and(|parsed| parsed.to_bits() == value.to_bits()) {
+            return with_unit;
+        }
+    }
+    value.to_string()
+}
+
+fn parse_tolerance(input: &str) -> Result<Option<f64>, String> {
     let input = input.trim();
     if input.is_empty() {
         return Ok(None);
     }
     input
+        .strip_suffix('%')
+        .unwrap_or(input)
+        .trim_end()
         .parse()
         .map(Some)
-        .map_err(|_| format!("{name} must be a number or left blank."))
+        .map_err(|_| "Enter a tolerance in percent or leave blank.".into())
+}
+
+fn edit_component_fields(ui: &mut egui::Ui, kind: Kind, details: &mut Details) -> bool {
+    let mut apply = false;
+    let mut focus = std::mem::take(&mut details.focus_value);
+    let mut row = |ui: &mut egui::Ui, name: &str, field: &mut String, hint: &str, tip: &str| {
+        ui.label(name).on_hover_text(tip);
+        let input = ui
+            .add(
+                egui::TextEdit::singleline(field)
+                    .desired_width(DETAIL_COLUMN)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text(hint),
+            )
+            .on_hover_text(tip);
+        if std::mem::take(&mut focus) {
+            input.request_focus();
+        }
+        apply |= input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.end_row();
+    };
+    let submit_label = egui::Grid::new("details-required").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
+        ui.label("Label");
+        let label = ui.add(egui::TextEdit::singleline(&mut details.label).desired_width(DETAIL_COLUMN));
+        let submit_label = label.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        ui.end_row();
+        match kind {
+            Kind::Resistor => row(
+                    ui, "Resistance", &mut details.value, "1 kΩ",
+                    "Nominal resistance in ohms. Changing resistance or tolerance samples a new actual resistance.",
+                ),
+            Kind::Capacitor => row(
+                    ui, "Capacitance", &mut details.value, "10 µF",
+                    "Capacitance in farads. A larger capacitor needs more charge for the same voltage change.",
+                ),
+            Kind::Inductor => row(
+                    ui, "Inductance", &mut details.value, "10 mH",
+                    "Inductance in henries. The coil stores magnetic energy and opposes changes in current.",
+                ),
+            Kind::Voltage => row(
+                    ui, "Voltage", &mut details.value, "5 V",
+                    "Constant voltage from terminal 1 to terminal 2, in volts.",
+                ),
+            Kind::Current => row(
+                    ui, "Current", &mut details.value, "1 mA",
+                    "Positive current flows from terminal 1 to terminal 2. Enter amperes or use a prefix such as mA.",
+                ),
+            Kind::StepVoltage => {
+                row(
+                    ui, "Initial voltage", &mut details.value, "0 V",
+                    "Source voltage before the transition starts.",
+                );
+                row(
+                    ui, "Final voltage", &mut details.final_voltage, "10 V",
+                    "Source voltage after the transition ends.",
+                );
+                row(
+                    ui, "Transition time", &mut details.transition_time, "0 s",
+                    "Time to ramp linearly between voltages. Enter 0 s for an instantaneous step.",
+                );
+            }
+            Kind::Ground | Kind::Voltmeter | Kind::Ammeter => {}
+        }
+        submit_label
+    }).inner;
+    if matches!(kind, Kind::Resistor | Kind::Inductor) {
+        ui.add_space(6.0);
+        ui.strong("Additional properties");
+        egui::Grid::new("details-optional").min_col_width(DETAIL_COLUMN).show(ui, |ui| {
+            if kind == Kind::Resistor {
+                row(
+                    ui, "Tolerance", &mut details.tolerance, "Unspecified (%)",
+                    "Allowed variation around nominal resistance, from 0 to 100 percent.",
+                );
+                row(
+                    ui, "Power rating", &mut details.power_rating, "Unspecified (W)",
+                    "A warning appears above this dissipation. Enter watts, such as 250 mW, or leave blank to disable.",
+                );
+            } else {
+                row(
+                    ui, "Winding resistance", &mut details.winding_resistance, "Ideal (Ω)",
+                    "Internal series resistance causes voltage drop and heating. Leave blank for an ideal winding or enter 0 Ω explicitly.",
+                );
+                row(
+                    ui, "Rated current", &mut details.rated_current, "Unspecified (A)",
+                    "Exceeding this current magnitude triggers a diagnostic without limiting current. Leave blank to disable.",
+                );
+            }
+        });
+    }
+    apply || submit_label
 }
 
 const DETAIL_COLUMN: f32 = 130.0;
@@ -1577,6 +1816,108 @@ fn detail_row(ui: &mut egui::Ui, label: &str, value: String) -> egui::Response {
             ui.end_row();
         })
         .response
+}
+
+fn format_finite_metric(value: f64, unit: &str) -> String {
+    if value.is_finite() {
+        simulation_ui::metric_with_unit(value, unit)
+    } else {
+        "Out of range".into()
+    }
+}
+
+fn show_inductor_results(
+    ui: &mut egui::Ui,
+    inductor: &Component,
+    reading: cirtam_core::solver::Reading,
+) {
+    let ComponentParams::Inductor {
+        henries,
+        winding_ohms,
+        rated_amperes,
+    } = inductor.params
+    else {
+        return;
+    };
+    let Some(current) = reading.current else {
+        return;
+    };
+
+    ui.add_space(4.0);
+    ui.strong("Properties");
+    detail_row(
+        ui,
+        "Inductance",
+        simulation_ui::metric_with_unit(henries, "H"),
+    );
+    detail_row(
+        ui,
+        "Winding resistance",
+        winding_ohms
+            .map(|ohms| simulation_ui::metric_with_unit(ohms, "Ω"))
+            .unwrap_or_else(|| "Ideal".into()),
+    )
+    .on_hover_text(
+        "Internal series resistance. Blank represents an ideal lossless winding; explicit 0 Ω is shown as 0 Ω.",
+    );
+    if let Some(rated) = rated_amperes {
+        detail_row(
+            ui,
+            "Rated current",
+            simulation_ui::metric_with_unit(rated, "A"),
+        )
+        .on_hover_text(
+            "Configured operating current limit. Exceeding it reports a diagnostic without clamping current.",
+        );
+    }
+
+    ui.add_space(4.0);
+    ui.strong("Measurements");
+    detail_row(
+        ui,
+        "Voltage",
+        simulation_ui::metric_with_unit(reading.voltage, "V"),
+    )
+    .on_hover_text("Terminal voltage V(terminal 1) − V(terminal 2) across the inductor.");
+    detail_row(ui, "Current", simulation_ui::metric_with_unit(current, "A"))
+        .on_hover_text("Signed branch current from terminal 1 to terminal 2.");
+
+    let power = reading.power().expect("inductor current implies power");
+    detail_row(ui, "Terminal power", format_finite_metric(power, "W")).on_hover_text(
+        "Signed electrical power at the inductor terminals (v · i). Positive absorbs energy; negative delivers stored magnetic energy back to the circuit.",
+    );
+
+    if let Some(energy) = reading.inductor_energy {
+        detail_row(ui, "Stored energy", format_finite_metric(energy, "J")).on_hover_text(
+            "Magnetic energy currently stored in the inductor field (½Li²). Distinct from terminal power and winding loss.",
+        );
+    }
+    if let Some(winding_power) = reading.inductor_winding_power {
+        detail_row(ui, "Winding loss", format_finite_metric(winding_power, "W")).on_hover_text(
+            "Resistive heat dissipated in the internal winding resistance (i²Rw). Distinct from signed terminal power during transients.",
+        );
+    }
+
+    if let Some(exceeded) = cirtam_core::solver::inductor_overcurrent(reading, inductor.params) {
+        ui.add_space(4.0);
+        let tip = "Compares current magnitude |i| against the configured rated current without clamping current or destroying the component.";
+        egui::Grid::new(("detail-row", "Current rating"))
+            .min_col_width(DETAIL_COLUMN)
+            .show(ui, |ui| {
+                ui.label("Current rating").on_hover_text(tip);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if exceeded {
+                        ui.colored_label(ui.visuals().error_fg_color, "Rated current exceeded")
+                            .on_hover_text(tip);
+                    } else {
+                        ui.monospace("Within rating").on_hover_text(tip);
+                    }
+                });
+                ui.end_row();
+            });
+    }
+
+    ui.label("Positive current flows from terminal 1 to terminal 2.");
 }
 
 fn show_resistor_results(ui: &mut egui::Ui, resistor: &Component, power: f64) {
@@ -1866,7 +2207,7 @@ mod interaction_tests {
         editor.run();
         editor.open_details(0, false);
         let before = sample_ui_frame(&mut editor, &ctx);
-        assert!(shows_text(&before, "V1 · 10 V"));
+        assert!(shows_text(&before, "10 V"));
         assert!(shows_text(&before, "Waiting for a DC reading."));
         assert!(shows_text(&before, "Live source value"));
         assert!(shows_text(&before, "Queue for next step"));
@@ -1890,9 +2231,17 @@ mod interaction_tests {
             });
 
             let output = sample_ui_frame(&mut editor, &ctx);
-            assert!(shows_text(&output, "V1 · 20 V"));
+            assert!(shows_text(&output, "20 V"));
             assert!(shows_text(&output, "Applied source value  20 V"));
-            assert!(!shows_text(&output, "V1 · 10 V"));
+            // VM1 reads half the source voltage. Distinguish its 10 V from V1's caption.
+            assert_eq!(
+                text_rect(&output, "20 V").left(),
+                text_rect(&output, "V1").left()
+            );
+            assert_eq!(
+                text_rect(&output, "10 V").left(),
+                text_rect(&output, "VM1").left()
+            );
             if expected_state == State::Failed {
                 assert!(shows_text(&output, "Last good reading at 60.000000000 s"));
             } else {
@@ -1901,8 +2250,8 @@ mod interaction_tests {
         }
         editor.stop();
         let design = sample_ui_frame(&mut editor, &ctx);
-        assert!(shows_text(&design, "V1 · 10 V"));
-        assert!(!shows_text(&design, "V1 · 20 V"));
+        assert!(shows_text(&design, "10 V"));
+        assert!(!shows_text(&design, "20 V"));
     }
 
     #[test]
@@ -2021,7 +2370,7 @@ mod interaction_tests {
         };
 
         editor.run();
-        let design_caption = caption_rect(&sample_ui_frame(&mut editor, &ctx), "V1 · 10 V");
+        let design_caption = caption_rect(&sample_ui_frame(&mut editor, &ctx), "10 V");
         click(
             &mut editor,
             design_caption.center(),
@@ -2031,7 +2380,7 @@ mod interaction_tests {
         wait_for_run(&mut editor, |run| run.snapshot.latest.is_some());
 
         change_source(&mut editor, 1.234567);
-        let wider = caption_rect(&sample_ui_frame(&mut editor, &ctx), "V1 · 1.234567 V");
+        let wider = caption_rect(&sample_ui_frame(&mut editor, &ctx), "1.234567 V");
         assert!(wider.right() > design_caption.right());
         let new_text = egui::pos2(
             (wider.right() + design_caption.right()) * 0.5,
@@ -2046,7 +2395,7 @@ mod interaction_tests {
         assert_eq!(details.value, "1.234567");
 
         change_source(&mut editor, 1.0);
-        let narrower = caption_rect(&sample_ui_frame(&mut editor, &ctx), "V1 · 1 V");
+        let narrower = caption_rect(&sample_ui_frame(&mut editor, &ctx), "1 V");
         assert!(narrower.right() < design_caption.right());
         let hidden = egui::pos2(
             (narrower.right() + design_caption.right()) * 0.5,
@@ -2066,7 +2415,7 @@ mod interaction_tests {
             .take()
             .expect("the design caption is clickable after Stop");
         assert_eq!(details.index, 0);
-        assert_eq!(details.value, "10");
+        assert_eq!(details.value, "10 V");
     }
 
     #[test]
@@ -2373,7 +2722,7 @@ mod interaction_tests {
         source.params = ComponentParams::Voltage { volts: 10.0 };
         wiring::add_component(&mut editor.circuit, source).unwrap();
         let output = frame(&mut editor, &ctx, vec![]);
-        let caption = text_rect(&output, "Supply · 10 V").center();
+        let caption = text_rect(&output, "Supply").center();
         frame(
             &mut editor,
             &ctx,
@@ -3032,12 +3381,81 @@ mod interaction_tests {
     }
 
     #[test]
+    fn appearance_apply_reset_and_history_preserve_electrical_data() {
+        let mut editor = Editor {
+            circuit: persistence::decode(include_str!("../../../examples/divider.crtm")).unwrap(),
+            ..Editor::default()
+        };
+        let original = editor.circuit.clone();
+        editor.circuit.components[1].appearance.label_offset = Some([3.5, -1.75]);
+        editor.circuit.components[1].appearance.value_offset = Some([1.0, 2.0]);
+        let positioned = editor.circuit.clone();
+        editor.open_details(1, false);
+        let output = sample_ui_frame(&mut editor, &egui::Context::default());
+        for name in [
+            "Appearance",
+            "Show label",
+            "Show value",
+            "Reset text positions",
+        ] {
+            assert!(shows_text(&output, name));
+        }
+        let mut draft = editor.details.take().unwrap();
+        draft.hide_label = true;
+        draft.hide_value = true;
+        editor.apply_details(&mut draft);
+        let hidden = editor.circuit.clone();
+        assert_eq!(
+            hidden.components[1].appearance.label_offset,
+            Some([3.5, -1.75])
+        );
+        assert_eq!(
+            persistence::decode(&persistence::encode(&hidden).unwrap()).unwrap(),
+            hidden
+        );
+        editor.history(false);
+        assert_eq!(editor.circuit, positioned);
+        editor.history(true);
+        assert_eq!(editor.circuit, hidden);
+        draft.reset_positions = true;
+        draft.hide_label = false;
+        draft.hide_value = false;
+        editor.apply_details(&mut draft);
+        assert_eq!(editor.circuit, original);
+    }
+
+    #[test]
+    fn placement_numbers_each_prefix_and_shares_voltage_numbers() {
+        let mut circuit = Circuit::default();
+        for (kind, expected) in [
+            (Kind::Resistor, "R1"),
+            (Kind::Capacitor, "C1"),
+            (Kind::Resistor, "R2"),
+            (Kind::Voltage, "V1"),
+            (Kind::Voltmeter, "VM1"),
+            (Kind::StepVoltage, "V2"),
+            (Kind::Current, "I1"),
+            (Kind::Ammeter, "A1"),
+            (Kind::Ground, ""),
+        ] {
+            let mut part = Component::new(kind, Point(0, 0));
+            part.label = placement_label(&circuit, kind);
+            assert_eq!(part.label, expected);
+            circuit.components.push(part);
+        }
+        circuit.components[0].label = "Load".into();
+        assert_eq!(placement_label(&circuit, Kind::Resistor), "R1");
+    }
+
+    #[test]
     fn native_clipboard_events_copy_and_paste_circuit_selection() {
         let ctx = egui::Context::default();
         let mut editor = Editor::default();
         let mut part = cirtam_core::circuit::Component::new(Kind::Resistor, Point(0, 0));
         part.label = "R1".into();
         part.rotation = 1;
+        part.appearance.label_offset = Some([1.25, -2.0]);
+        part.appearance.hide_value = true;
         wiring::add_component(&mut editor.circuit, part).unwrap();
         editor.selection.insert(Item::Component(0));
         frame(&mut editor, &ctx, vec![]);
@@ -3047,7 +3465,11 @@ mod interaction_tests {
             &ctx,
             vec![egui::Event::Paste(CIRCUIT_CLIPBOARD_MARKER.into())],
         );
-        assert_eq!(editor.circuit.components[1].label, "R1");
+        assert_eq!(editor.circuit.components[1].label, "R2");
+        assert_eq!(
+            editor.circuit.components[1].appearance,
+            editor.circuit.components[0].appearance
+        );
         assert_eq!(editor.circuit.components[1].rotation, 1);
         assert_ne!(
             editor.circuit.components[0].at,
@@ -3155,7 +3577,7 @@ mod interaction_tests {
         );
         assert!(editor.details.as_ref().unwrap().value.is_empty());
         assert!(output.platform_output.commands.iter().any(|command| {
-            matches!(command, egui::OutputCommand::CopyText(text) if text == "1000")
+            matches!(command, egui::OutputCommand::CopyText(text) if text == "1 kΩ")
         }));
         assert_eq!(editor.circuit, original);
         assert!(editor.clipboard.is_none());
@@ -5095,5 +5517,885 @@ mod interaction_tests {
         editor.saved = divider;
         let menu = click_text(&mut editor, &ctx, "Simulation");
         assert!(!shows_text(&menu, "Initialization"));
+    }
+
+    #[test]
+    fn inductor_sidebar_automatic_naming_copy_cut_paste_and_undo_redo() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+
+        // Sidebar lists Inductor under Passives and activates placement.
+        let initial = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&initial, "Passives"));
+        assert!(shows_text(&initial, "Inductor"));
+        click_text(&mut editor, &ctx, "Inductor");
+        assert!(matches!(
+            editor.tool,
+            Tool::Place {
+                kind: Kind::Inductor,
+                rotation: 0
+            }
+        ));
+
+        // Place three inductors on canvas via click -> L1, L2, L3.
+        let canvas_center = egui::pos2(600.0, 350.0);
+        for offset_x in [-110.0, 0.0, 110.0] {
+            let pos = canvas_center + egui::vec2(offset_x, 0.0);
+            frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(pos)]);
+            frame(&mut editor, &ctx, vec![primary_button(pos, true)]);
+            frame(&mut editor, &ctx, vec![primary_button(pos, false)]);
+        }
+        let labels = |ed: &Editor| -> Vec<String> {
+            ed.circuit
+                .components
+                .iter()
+                .map(|part| part.label.clone())
+                .collect()
+        };
+        assert_eq!(labels(&editor), vec!["L1", "L2", "L3"]);
+
+        // Delete L2 and place a new inductor -> reuses smallest unused L2.
+        editor.tool = Tool::Select;
+        editor.selection = HashSet::from([Item::Component(1)]);
+        editor.delete();
+        assert_eq!(labels(&editor), vec!["L1", "L3"]);
+
+        editor.place(Kind::Inductor);
+        let pos = canvas_center + egui::vec2(0.0, 88.0);
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(pos)]);
+        frame(&mut editor, &ctx, vec![primary_button(pos, true)]);
+        frame(&mut editor, &ctx, vec![primary_button(pos, false)]);
+        assert_eq!(labels(&editor), vec!["L1", "L3", "L2"]);
+
+        // Each component prefix has its own numbering.
+        editor.place(Kind::Resistor);
+        let r_pos = canvas_center + egui::vec2(-110.0, 88.0);
+        frame(&mut editor, &ctx, vec![egui::Event::PointerMoved(r_pos)]);
+        frame(&mut editor, &ctx, vec![primary_button(r_pos, true)]);
+        frame(&mut editor, &ctx, vec![primary_button(r_pos, false)]);
+        assert_eq!(editor.circuit.components.last().unwrap().label, "R1");
+
+        // Rename L3 to a custom label, then Copy/Paste L1, custom "Filter coil", and L2 together.
+        editor.tool = Tool::Select;
+        editor.change(|c| c.components[1].label = "Filter coil".into());
+        editor.selection =
+            HashSet::from([Item::Component(0), Item::Component(1), Item::Component(2)]);
+        editor.copy_selection(&ctx, ClipboardAction::Copy);
+        let before_copy_paste = editor.circuit.clone();
+        editor.paste();
+        assert_eq!(
+            labels(&editor),
+            vec!["L1", "Filter coil", "L2", "R1", "L3", "Filter coil", "L4"]
+        );
+
+        // Undo/Redo restores copy-paste labels deterministically.
+        let after_copy_paste = editor.circuit.clone();
+        editor.history(false);
+        assert_eq!(editor.circuit, before_copy_paste);
+        editor.history(true);
+        assert_eq!(editor.circuit, after_copy_paste);
+
+        // Cut L1 and L2 -> first Paste preserves L1 and L2; second Paste avoids collisions (L5, L6).
+        editor.selection = HashSet::from([Item::Component(0), Item::Component(2)]);
+        editor.copy_selection(&ctx, ClipboardAction::Cut);
+        assert_eq!(
+            labels(&editor),
+            vec!["Filter coil", "R1", "L3", "Filter coil", "L4"]
+        );
+        editor.paste();
+        assert_eq!(
+            labels(&editor),
+            vec!["Filter coil", "R1", "L3", "Filter coil", "L4", "L1", "L2"]
+        );
+        editor.paste();
+        assert_eq!(
+            labels(&editor),
+            vec![
+                "Filter coil",
+                "R1",
+                "L3",
+                "Filter coil",
+                "L4",
+                "L1",
+                "L2",
+                "L5",
+                "L6"
+            ]
+        );
+    }
+
+    #[test]
+    fn design_panels_share_units_and_keep_optional_fields_specific_to_the_part() {
+        for (kind, field, value) in [
+            (Kind::Resistor, "Resistance", "1 kΩ"),
+            (Kind::Capacitor, "Capacitance", "10 µF"),
+            (Kind::Voltage, "Voltage", "5 V"),
+            (Kind::Current, "Current", "1 mA"),
+            (Kind::StepVoltage, "Initial voltage", "0 V"),
+        ] {
+            let mut editor = Editor::default();
+            let mut part = Component::new(kind, Point(0, 0));
+            part.label = "Test".into();
+            wiring::add_component(&mut editor.circuit, part).unwrap();
+            editor.open_details(0, false);
+            let output = sample_ui_frame(&mut editor, &egui::Context::default());
+            assert!(shows_text(&output, &format!("{} — Test", kind.name())));
+            assert!(shows_text(&output, field));
+            assert_eq!(
+                shows_text(&output, "Additional properties"),
+                kind == Kind::Resistor
+            );
+            let mut draft = editor.details.take().unwrap();
+            assert_eq!(draft.value, value);
+            editor.apply_details(&mut draft);
+            assert!(draft.error.is_none() && editor.undo.is_empty());
+            if kind == Kind::Resistor {
+                draft.power_rating = "250 mW".into();
+                draft.tolerance = "5 %".into();
+                editor.apply_details(&mut draft);
+                assert!(draft.error.is_none());
+                let sampled = editor.circuit.clone();
+                editor.open_details(0, false);
+                let mut reopened = editor.details.take().unwrap();
+                assert_eq!(reopened.power_rating, "250 mW");
+                editor.apply_details(&mut reopened);
+                assert_eq!(editor.circuit, sampled);
+            }
+        }
+    }
+
+    #[test]
+    fn inductor_details_supports_lossless_si_optional_fields_and_invalid_recovery() {
+        let ctx = egui::Context::default();
+        let mut editor = Editor::default();
+        let mut inductor = Component::new(Kind::Inductor, Point(0, 0));
+        inductor.label = "L1".into();
+        wiring::add_component(&mut editor.circuit, inductor).unwrap();
+        editor.saved = editor.circuit.clone();
+
+        // Opening Details shows expected layout, formatted 10 mH, and blank optional fields.
+        editor.open_details(0, false);
+        let output = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&output, "Inductor — L1"));
+        assert!(shows_text(&output, "Inductance"));
+        assert!(shows_text(&output, "Additional properties"));
+        assert!(shows_text(&output, "Winding resistance"));
+        assert!(shows_text(&output, "Rated current"));
+        {
+            let details = editor.details.as_ref().unwrap();
+            assert_eq!(details.value, "10 mH");
+            assert_eq!(details.winding_resistance, "");
+            assert_eq!(details.rated_current, "");
+        }
+
+        // Applying without changes is bit-exact lossless (no dirty state, no undo snapshot).
+        let mut details = editor.details.take().unwrap();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        assert_eq!(editor.saved, editor.circuit);
+        assert!(editor.undo.is_empty());
+
+        // Edit inductance, winding resistance, and rated current using SI prefixes and unit suffixes.
+        details.value = "470 nH".into();
+        details.winding_resistance = "250 mΩ".into();
+        details.rated_current = "50 mA".into();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        assert_ne!(editor.saved, editor.circuit);
+        assert_eq!(editor.undo.len(), 1);
+        assert_eq!(
+            editor.circuit.components[0].params,
+            ComponentParams::Inductor {
+                henries: Kind::Inductor.parse_value("470 nH").unwrap(),
+                winding_ohms: Some(0.25),
+                rated_amperes: Some(0.05),
+            }
+        );
+
+        // Explicit 0 Ω is distinct from blank (ideal) winding resistance.
+        details.winding_resistance = "0 Ω".into();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        assert_eq!(
+            editor.circuit.components[0].params,
+            ComponentParams::Inductor {
+                henries: Kind::Inductor.parse_value("470 nH").unwrap(),
+                winding_ohms: Some(0.0),
+                rated_amperes: Some(0.05),
+            }
+        );
+        editor.open_details(0, false);
+        assert_eq!(editor.details.as_ref().unwrap().winding_resistance, "0 Ω");
+        assert_eq!(editor.details.as_ref().unwrap().rated_current, "50 mA");
+
+        // Clearing optional fields restores None.
+        let mut details = editor.details.take().unwrap();
+        details.winding_resistance.clear();
+        details.rated_current.clear();
+        editor.apply_details(&mut details);
+        assert!(details.error.is_none());
+        assert_eq!(
+            editor.circuit.components[0].params,
+            ComponentParams::Inductor {
+                henries: Kind::Inductor.parse_value("470 nH").unwrap(),
+                winding_ohms: None,
+                rated_amperes: None,
+            }
+        );
+
+        // High-precision and extreme values round-trip through open_details -> apply_details bit-for-bit.
+        for params in [
+            ComponentParams::Inductor {
+                henries: 0.012_345_678_901_234_5,
+                winding_ohms: Some(0.000_333_333_333_333_33),
+                rated_amperes: Some(1.234_567_890_123_45),
+            },
+            ComponentParams::Inductor {
+                henries: 1e-5,
+                winding_ohms: Some(0.0),
+                rated_amperes: Some(f64::MIN_POSITIVE),
+            },
+            ComponentParams::Inductor {
+                henries: f64::MIN_POSITIVE,
+                winding_ohms: Some(1e15),
+                rated_amperes: Some(1e-15),
+            },
+        ] {
+            editor.circuit.components[0].params = params;
+            editor.open_details(0, false);
+            let mut d = editor.details.take().unwrap();
+            editor.apply_details(&mut d);
+            assert!(d.error.is_none(), "{params:?} -> {:?}", d.error);
+            let (
+                ComponentParams::Inductor {
+                    henries: h1,
+                    winding_ohms: w1,
+                    rated_amperes: r1,
+                },
+                ComponentParams::Inductor {
+                    henries: h2,
+                    winding_ohms: w2,
+                    rated_amperes: r2,
+                },
+            ) = (params, editor.circuit.components[0].params)
+            else {
+                panic!("expected inductor");
+            };
+            assert_eq!(h1.to_bits(), h2.to_bits(), "{params:?}");
+            assert_eq!(w1.map(f64::to_bits), w2.map(f64::to_bits), "{params:?}");
+            assert_eq!(r1.map(f64::to_bits), r2.map(f64::to_bits), "{params:?}");
+        }
+
+        // Invalid entries fail without overwriting the previously valid circuit.
+        editor.circuit.components[0].params = ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: Some(25.0),
+            rated_amperes: Some(0.5),
+        };
+        let valid_snapshot = editor.circuit.clone();
+        for (l, r, i) in [
+            ("0", "25", "0.5"),
+            ("-10 mH", "25", "0.5"),
+            ("1e308 GH", "25", "0.5"),
+            ("1e-320 pH", "25", "0.5"),
+            ("10 mH", "-1 Ω", "0.5"),
+            ("10 mH", "1e-400", "0.5"),
+            ("10 mH", "25", "0 A"),
+            ("10 mH", "25", "-0.5 A"),
+            ("10 mH", "25", "NaN"),
+        ] {
+            editor.open_details(0, false);
+            let mut d = editor.details.take().unwrap();
+            d.value = l.into();
+            d.winding_resistance = r.into();
+            d.rated_current = i.into();
+            editor.apply_details(&mut d);
+            assert!(d.error.is_some(), "should reject ({l}, {r}, {i})");
+            assert_eq!(editor.circuit, valid_snapshot);
+        }
+
+        // Undo/redo tracks Details edits cleanly.
+        editor.open_details(0, false);
+        let mut d = editor.details.take().unwrap();
+        d.value = "22 mH".into();
+        editor.apply_details(&mut d);
+        assert!(d.error.is_none());
+        let after_edit = editor.circuit.clone();
+        assert_ne!(after_edit, valid_snapshot);
+        editor.history(false);
+        assert_eq!(editor.circuit, valid_snapshot);
+        editor.history(true);
+        assert_eq!(editor.circuit, after_edit);
+    }
+
+    #[test]
+    fn wired_inductor_saves_reopens_and_keeps_phase2_solver_guard() {
+        let path = temp_crtm_path("inductor-save");
+        let mut editor = Editor {
+            path: Some(path.clone()),
+            ..Editor::default()
+        };
+
+        let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+        source.rotation = 1;
+        let mut ideal = Component::new(Kind::Inductor, Point(0, -2));
+        ideal.label = "L1".into();
+        let mut non_ideal = Component::new(Kind::Inductor, Point(6, 0));
+        non_ideal.rotation = 1;
+        non_ideal.label = "Main coil".into();
+        non_ideal.params = ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: Some(0.0),
+            rated_amperes: Some(0.5),
+        };
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+
+        for part in [source, ideal, non_ideal, ground] {
+            editor
+                .try_change(|c| wiring::add_component(c, part))
+                .unwrap();
+        }
+        editor
+            .try_change(|c| {
+                let pin = |c: &Circuit, part: usize, term: usize| {
+                    wiring::Target::Node(
+                        c.connections.terminals[part][term],
+                        c.components[part].terminal(term),
+                    )
+                };
+                for ((p1, t1), (p2, t2)) in [
+                    ((0, 0), (1, 0)),
+                    ((1, 1), (2, 0)),
+                    ((0, 1), (3, 0)),
+                    ((2, 1), (3, 0)),
+                ] {
+                    let (from, to) = (pin(c, p1, t1), pin(c, p2, t2));
+                    wiring::connect(c, from, &[], to)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        let edited = editor.circuit.clone();
+        assert_ne!(editor.saved, edited);
+
+        assert!(editor.save(false));
+        assert_eq!(editor.saved, edited);
+
+        let mut reopened = Editor::default();
+        reopened.load_document(Some(path.clone()));
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(reopened.circuit, edited);
+        assert_eq!(reopened.saved, edited);
+
+        // Two ideal inductors (blank and explicit 0 Ω) in series across a voltage source
+        // form an ideal DC voltage-branch loop and report a serious diagnostic.
+        let dc_err = solver::solve(&reopened.circuit).unwrap_err();
+        assert!(dc_err.iter().any(|d| d.message.contains("closes a loop")));
+    }
+
+    #[test]
+    fn inductor_details_measurements_rating_status_and_impulse_warnings_in_desktop_editor() {
+        use cirtam_core::circuit::Wire;
+        use cirtam_core::topology::Connections;
+
+        let build_rl = |source_params: ComponentParams, inductor_params: ComponentParams| {
+            let mut src = Component::new(Kind::Voltage, Point(-6, 0));
+            src.rotation = 1;
+            src.params = source_params;
+            let mut r = Component::new(Kind::Resistor, Point(0, -2));
+            r.params = ComponentParams::Resistor {
+                ohms: 100.0,
+                tolerance_percent: None,
+                power_watts: None,
+                actual_ohms: None,
+            };
+            let mut l = Component::new(Kind::Inductor, Point(6, 0));
+            l.rotation = 1;
+            l.label = "L1".into();
+            l.params = inductor_params;
+            let mut g = Component::new(Kind::Ground, Point(0, 6));
+            g.rotation = 1;
+            Circuit {
+                connections: Connections {
+                    terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                    wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                    ..Default::default()
+                },
+                components: vec![src, r, l, g],
+                wires: vec![
+                    Wire(Point(-6, -2), Point(-2, -2)),
+                    Wire(Point(2, -2), Point(6, -2)),
+                    Wire(Point(-6, 2), Point(0, 4)),
+                    Wire(Point(0, 4), Point(6, 2)),
+                ],
+            }
+        };
+
+        let ctx = egui::Context::default();
+
+        // 1. Reference Circuit A (ideal 10 mH, manual DC): shows voltage, current, terminal power,
+        //    stored energy (50 µJ), Ideal winding, and omits Winding loss and Current rating.
+        let circuit_a = build_rl(
+            ComponentParams::Voltage { volts: 10.0 },
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: None,
+                rated_amperes: None,
+            },
+        );
+        let mut editor = Editor {
+            circuit: circuit_a.clone(),
+            saved: circuit_a,
+            sampling: Settings {
+                analysis: AnalysisPreference::DcOperatingPoint,
+                mode: simulation::Mode::Timed,
+                timestep: 1e-3,
+                end: 1e-3,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+        assert_eq!(editor.auto_resolved_analysis(), AnalysisKind::Transient);
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        let out_a = sample_ui_frame(&mut editor, &ctx);
+        for expected in [
+            "Inductor — L1",
+            "Properties",
+            "10 mH",
+            "Ideal",
+            "Measurements",
+            "0 V",
+            "100 mA",
+            "0 W",
+            "50 µJ",
+        ] {
+            assert!(shows_text(&out_a, expected), "missing {expected}");
+        }
+        assert!(!shows_text(&out_a, "Winding loss"));
+        assert!(!shows_text(&out_a, "Current rating"));
+        editor.stop();
+
+        // 2. Reference Circuit B (Rw = 25 Ω, rated = 100 mA, manual DC): shows 2 V, 80 mA,
+        //    160 mW terminal power, 32 µJ stored energy, 160 mW winding loss, Within rating.
+        let circuit_b = build_rl(
+            ComponentParams::Voltage { volts: 10.0 },
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: Some(25.0),
+                rated_amperes: Some(0.1),
+            },
+        );
+        editor.circuit = circuit_b.clone();
+        editor.saved = circuit_b;
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        let out_b = sample_ui_frame(&mut editor, &ctx);
+        for expected in [
+            "25 Ω",
+            "100 mA",
+            "2 V",
+            "80 mA",
+            "160 mW",
+            "32 µJ",
+            "Winding loss",
+            "Current rating",
+            "Within rating",
+        ] {
+            assert!(shows_text(&out_b, expected), "missing {expected}");
+        }
+        assert!(!shows_text(&out_b, "Rated current exceeded"));
+        editor.stop();
+
+        // 3. Reference Circuit D (rated = 50 mA, negative polarity -10 V, manual DC):
+        //    shows unclamped -100 mA and "Rated current exceeded".
+        let circuit_d = build_rl(
+            ComponentParams::Voltage { volts: -10.0 },
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: None,
+                rated_amperes: Some(0.05),
+            },
+        );
+        editor.circuit = circuit_d.clone();
+        editor.saved = circuit_d;
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        let out_d = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&out_d, "-100 mA"));
+        assert!(shows_text(&out_d, "50 mA"));
+        assert!(shows_text(&out_d, "Rated current exceeded"));
+        editor.stop();
+
+        // 4. Reference Circuit C discharge with 50 mA rating recovers to "Within rating" at 100 µs.
+        let circuit_c = build_rl(
+            ComponentParams::StepVoltage {
+                initial_volts: 10.0,
+                final_volts: 0.0,
+                transition_seconds: 0.0,
+            },
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: None,
+                rated_amperes: Some(0.05),
+            },
+        );
+        editor.circuit = circuit_c.clone();
+        editor.saved = circuit_c;
+        editor.sampling = Settings {
+            analysis: AnalysisPreference::Auto,
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: simulation::Mode::Timed,
+            timestep: 10e-6,
+            end: 100e-6,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(2, false);
+        let out_c = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&out_c, "Within rating"));
+        assert!(!shows_text(&out_c, "Rated current exceeded"));
+        assert!(editor.current_diagnostics().is_empty());
+        editor.stop();
+
+        // 5. Impulse warning (I-L cutset under Start at zero) surfaces in Diagnostics and clears on Stop.
+        let mut isrc = Component::new(Kind::Current, Point(-6, 0));
+        isrc.rotation = 3;
+        isrc.params = ComponentParams::Current { amperes: 2.0 };
+        let mut ind = Component::new(Kind::Inductor, Point(6, 0));
+        ind.rotation = 1;
+        ind.label = "L1".into();
+        let mut gnd = Component::new(Kind::Ground, Point(0, 6));
+        gnd.rotation = 1;
+        let cutset = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+                wires: vec![[1, 2], [0, 4], [4, 3]],
+                ..Default::default()
+            },
+            components: vec![isrc, ind, gnd],
+            wires: vec![
+                Wire(Point(-6, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        };
+        editor.circuit = cutset.clone();
+        editor.saved = cutset;
+        editor.sampling = Settings {
+            analysis: AnalysisPreference::Auto,
+            transient_init: TransientInitialization::Zero,
+            mode: simulation::Mode::Timed,
+            timestep: 1e-3,
+            end: 5e-3,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        let _ = frame(&mut editor, &ctx, vec![]);
+        let diag_frame = frame(&mut editor, &ctx, vec![]);
+        assert!(shows_text(&diag_frame, "Diagnostics"));
+        assert!(shows_text(&diag_frame, "Warning"));
+        assert_eq!(editor.current_diagnostics().len(), 1);
+        assert!(editor.current_diagnostics()[0].message.contains("timestep"));
+
+        editor.stop();
+        assert!(editor.design());
+        assert!(editor.current_diagnostics().is_empty());
+    }
+
+    #[test]
+    fn inductor_failed_init_overflow_ui_invalidation_and_saved_document_immutability() {
+        use cirtam_core::circuit::Wire;
+        use cirtam_core::topology::Connections;
+
+        let ctx = egui::Context::default();
+
+        // 1. Parallel ideal inductors with DC init: startup fails cleanly, stays in Design,
+        //    never shows misleading "Within rating", and switching to Start at zero succeeds.
+        let mut src = Component::new(Kind::Voltage, Point(-6, 0));
+        src.rotation = 1;
+        src.params = ComponentParams::Voltage { volts: 10.0 };
+        let mut r = Component::new(Kind::Resistor, Point(0, -2));
+        r.params = ComponentParams::Resistor {
+            ohms: 100.0,
+            tolerance_percent: Some(5.0),
+            power_watts: None,
+            actual_ohms: Some(102.5),
+        };
+        let mut l1 = Component::new(Kind::Inductor, Point(6, 0));
+        l1.rotation = 1;
+        l1.label = "L1".into();
+        l1.params = ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: None,
+            rated_amperes: Some(0.05),
+        };
+        let mut l2 = Component::new(Kind::Inductor, Point(12, 0));
+        l2.rotation = 1;
+        l2.label = "L2".into();
+        let mut g = Component::new(Kind::Ground, Point(0, 6));
+        g.rotation = 1;
+        let parallel_ideal = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7], vec![8]],
+                wires: vec![[0, 2], [3, 4], [4, 6], [1, 8], [5, 8], [7, 8]],
+                ..Default::default()
+            },
+            components: vec![src, r, l1, l2, g],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(6, -2), Point(12, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(6, 2), Point(0, 4)),
+                Wire(Point(12, 2), Point(0, 4)),
+            ],
+        };
+        let encoded_before = persistence::encode(&parallel_ideal).unwrap();
+
+        let mut editor = Editor {
+            circuit: parallel_ideal.clone(),
+            saved: parallel_ideal.clone(),
+            sampling: Settings {
+                analysis: AnalysisPreference::Auto,
+                transient_init: TransientInitialization::DcOperatingPoint,
+                mode: simulation::Mode::Timed,
+                timestep: 10e-6,
+                end: 30e-6,
+                ..Settings::default()
+            },
+            ..Editor::default()
+        };
+        editor.run();
+        assert!(editor.design());
+        assert!(!editor.current_diagnostics().is_empty());
+        assert!(editor
+            .current_diagnostics()
+            .iter()
+            .any(|d| d.location == Some(Location::Component(3))
+                && d.message.contains("closes a loop")));
+        // Opening Details in Design after failed startup shows editable fields, never "Within rating".
+        editor.open_details(2, false);
+        let failed_details = sample_ui_frame(&mut editor, &ctx);
+        assert!(!shows_text(&failed_details, "Within rating"));
+        assert!(!shows_text(&failed_details, "Rated current exceeded"));
+
+        // Switching to Start at zero clears startup diagnostics and runs the valid transient topology.
+        assert!(editor.set_transient_initialization(TransientInitialization::Zero));
+        assert!(editor.current_diagnostics().is_empty());
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        assert!(!editor.design());
+
+        // Switching AnalysisPreference after completion invalidates results & preserves saved document,
+        // resistor tolerance sample, and undo history untouched.
+        assert!(editor.set_analysis_preference(AnalysisPreference::DcOperatingPoint));
+        assert!(editor.design());
+        assert!(editor.current_diagnostics().is_empty());
+        assert_eq!(editor.circuit, parallel_ideal);
+        assert_eq!(editor.saved, parallel_ideal);
+        assert!(editor.undo.is_empty());
+        assert_eq!(
+            persistence::encode(&editor.circuit).unwrap(),
+            encoded_before
+        );
+        assert_eq!(
+            editor.circuit.components[1].effective_resistance(),
+            Some(102.5)
+        );
+
+        // 2. Derived overflow in desktop Details displays "Out of range" with finite Voltage & Current.
+        let mut ov_v = Component::new(Kind::Voltage, Point(-6, 0));
+        ov_v.rotation = 1;
+        ov_v.params = ComponentParams::Voltage { volts: 1e200 };
+        let mut ov_l = Component::new(Kind::Inductor, Point(6, 0));
+        ov_l.rotation = 1;
+        ov_l.label = "L1".into();
+        ov_l.params = ComponentParams::Inductor {
+            henries: 1.0,
+            winding_ohms: Some(1.0),
+            rated_amperes: None,
+        };
+        let mut ov_g = Component::new(Kind::Ground, Point(0, 6));
+        ov_g.rotation = 1;
+        let overflow_circuit = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+                wires: vec![[0, 2], [1, 4], [4, 3]],
+                ..Default::default()
+            },
+            components: vec![ov_v, ov_l, ov_g],
+            wires: vec![
+                Wire(Point(-6, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        };
+        editor.circuit = overflow_circuit.clone();
+        editor.saved = overflow_circuit;
+        editor.sampling = Settings {
+            analysis: AnalysisPreference::DcOperatingPoint,
+            mode: simulation::Mode::Timed,
+            timestep: 1e-3,
+            end: 1e-3,
+            ..Settings::default()
+        };
+        editor.run();
+        wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+        editor.open_details(1, false);
+        let ov_out = sample_ui_frame(&mut editor, &ctx);
+        assert!(shows_text(&ov_out, "Out of range"));
+        assert!(shows_text(&ov_out, "Terminal power"));
+        assert!(shows_text(&ov_out, "Stored energy"));
+        assert!(shows_text(&ov_out, "Winding loss"));
+        // Verify desktop DC reading matches core solver::solve directly.
+        let core_sol = solver::solve(&editor.circuit).unwrap();
+        let ui_reading = editor.latest_sample().unwrap().solution.readings[1];
+        assert_eq!(ui_reading.voltage, core_sol.readings[1].voltage);
+        assert_eq!(ui_reading.current, core_sol.readings[1].current);
+        assert_eq!(
+            ui_reading.inductor_energy.map(f64::to_bits),
+            core_sol.readings[1].inductor_energy.map(f64::to_bits)
+        );
+        assert_eq!(
+            ui_reading.inductor_winding_power.map(f64::to_bits),
+            core_sol.readings[1]
+                .inductor_winding_power
+                .map(f64::to_bits)
+        );
+    }
+
+    #[test]
+    fn saved_rl_and_rlc_examples_load_run_and_render_without_caption_overlap() {
+        let ctx = egui::Context::default();
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let cases = [
+            (
+                root.join("examples/rl-charge.crtm"),
+                0.1_f64,
+                3_usize, // L1
+                2_usize, // A1
+                4_usize, // VM1
+            ),
+            (
+                root.join("examples/rlc-series.crtm"),
+                0.2_f64,
+                2_usize, // L1
+                3_usize, // A1
+                5_usize, // VM1
+            ),
+        ];
+
+        let check_no_caption_overlap = |editor: &mut Editor, label: &str| {
+            let canvas_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(980.0, 680.0));
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(canvas_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| crate::canvas::show(editor, ui));
+                },
+            );
+            let body_circles: Vec<egui::Rect> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Circle(c) if c.radius > 6.5 => Some(egui::Rect::from_center_size(
+                        c.center,
+                        egui::vec2(c.radius * 2.0, c.radius * 2.0),
+                    )),
+                    _ => None,
+                })
+                .collect();
+            // Collect rendered component labels/values (ignore 9 pt pin digits "1"/"2" and meter "V"/"A").
+            let text_rects: Vec<(String, egui::Rect)> = output
+                .shapes
+                .iter()
+                .filter_map(|clipped| match &clipped.shape {
+                    egui::Shape::Text(t) => {
+                        let s = t.galley.job.text.as_str();
+                        if matches!(s, "1" | "2" | "V" | "A") {
+                            None
+                        } else {
+                            Some((
+                                s.to_owned(),
+                                egui::Rect::from_min_size(t.pos, t.galley.size()),
+                            ))
+                        }
+                    }
+                    _ => None,
+                })
+                .collect();
+            // Deduplicate synthesized bold double-draws (same text at 1 px horizontal offset).
+            let mut merged: Vec<(String, egui::Rect)> = Vec::new();
+            for (text, rect) in text_rects {
+                if let Some(prev) = merged
+                    .last_mut()
+                    .filter(|(t, r)| t == &text && (r.min.x - rect.min.x).abs() <= 2.0)
+                {
+                    prev.1 = prev.1.union(rect);
+                } else {
+                    merged.push((text, rect));
+                }
+            }
+            assert!(merged.len() >= 6, "{label}: too few captions {merged:?}");
+            for (text, rect) in &merged {
+                assert!(
+                    canvas_rect.contains_rect(*rect),
+                    "{label}: caption {text:?} ({rect:?}) clipped outside {canvas_rect:?}"
+                );
+                for circle in &body_circles {
+                    assert!(
+                        !rect.intersects(*circle),
+                        "{label}: caption {text:?} ({rect:?}) overlaps component body {circle:?}"
+                    );
+                }
+            }
+            for i in 0..merged.len() {
+                for j in (i + 1)..merged.len() {
+                    assert!(
+                        !merged[i].1.intersects(merged[j].1),
+                        "{label}: caption {:?} ({:?}) overlaps {:?} ({:?})",
+                        merged[i].0,
+                        merged[i].1,
+                        merged[j].0,
+                        merged[j].1
+                    );
+                }
+            }
+        };
+
+        for (path, end_s, l_idx, a_idx, vm_idx) in cases {
+            let mut editor = Editor::default();
+            editor.load_document(Some(path.clone()));
+            assert_eq!(editor.sampling.analysis, AnalysisPreference::Auto);
+            assert_eq!(editor.resolved_analysis(), AnalysisKind::Transient);
+            assert!(editor.current_diagnostics().is_empty());
+
+            check_no_caption_overlap(&mut editor, &format!("{} design", path.display()));
+
+            editor.sampling.mode = simulation::Mode::Timed;
+            editor.sampling.timestep = 1e-3;
+            editor.sampling.end = end_s;
+            editor.run();
+            wait_for_run(&mut editor, |run| run.snapshot.state == State::Completed);
+            assert!(editor.current_diagnostics().is_empty());
+
+            let sample = editor.latest_sample().expect("completed sample");
+            assert_eq!(
+                sample.solution.readings[a_idx].current,
+                sample.solution.readings[l_idx].current
+            );
+            assert!(sample.solution.readings[vm_idx].voltage.is_finite());
+
+            check_no_caption_overlap(&mut editor, &format!("{} simulation", path.display()));
+        }
     }
 }

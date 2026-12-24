@@ -5,9 +5,9 @@ use cirtam_core::{
 use serde_json::{json, Value};
 
 #[test]
-fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits() {
+fn v3_round_trips_all_nine_component_kinds_with_exact_omission_and_float_bits() {
     let mut circuit = Circuit::default();
-    let specs: [(ComponentParams, &str); 8] = [
+    let specs: [(ComponentParams, &str); 9] = [
         (
             ComponentParams::Resistor {
                 ohms: 0.1 + 0.2,
@@ -22,6 +22,14 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
                 farads: f64::from_bits(1),
             },
             "C1",
+        ),
+        (
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: Some(2.0),
+                rated_amperes: Some(0.5),
+            },
+            "L1",
         ),
         (ComponentParams::Voltage { volts: -1e307 }, "V1"),
         (
@@ -65,10 +73,10 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
     assert_eq!(doc["format"], "cirtam");
     assert_eq!(doc["version"], 3);
     let components = doc["circuit"]["components"].as_array().unwrap();
-    assert!(components[5].get("label").is_none());
-    assert_eq!(components[5]["params"], json!({"kind": "Ground"}));
-    assert_eq!(components[6]["params"], json!({"kind": "Voltmeter"}));
-    assert_eq!(components[7]["params"], json!({"kind": "Ammeter"}));
+    assert!(components[6].get("label").is_none());
+    assert_eq!(components[6]["params"], json!({"kind": "Ground"}));
+    assert_eq!(components[7]["params"], json!({"kind": "Voltmeter"}));
+    assert_eq!(components[8]["params"], json!({"kind": "Ammeter"}));
 
     // Verify optional resistor fields are omitted when absent.
     let mut plain_resistor = Circuit::default();
@@ -88,7 +96,7 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
     let (version, reopened) = persistence::decode_with_version(&encoded).unwrap();
     assert_eq!(version, persistence::FORMAT_VERSION);
     assert_eq!(reopened, circuit);
-    assert_eq!(reopened.components[5].label, "");
+    assert_eq!(reopened.components[6].label, "");
 
     // Unordered keys inside ComponentParams decode identically.
     let unordered = r#"{
@@ -113,6 +121,7 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
     // Preserve signed -0.0 and f64::MAX bit patterns across JSON round-trip.
     let mut boundary_bits = Circuit::default();
     boundary_bits.components.push(Component {
+        appearance: Default::default(),
         at: Point(0, 0),
         rotation: 0,
         label: String::new(),
@@ -165,6 +174,22 @@ fn v3_round_trips_all_eight_component_kinds_with_exact_omission_and_float_bits()
                 ComponentParams::Capacitor { farads: f2 },
             ) => {
                 assert_eq!(f1.to_bits(), f2.to_bits());
+            }
+            (
+                ComponentParams::Inductor {
+                    henries: h1,
+                    winding_ohms: w1,
+                    rated_amperes: r1,
+                },
+                ComponentParams::Inductor {
+                    henries: h2,
+                    winding_ohms: w2,
+                    rated_amperes: r2,
+                },
+            ) => {
+                assert_eq!(h1.to_bits(), h2.to_bits());
+                assert_eq!(w1.map(f64::to_bits), w2.map(f64::to_bits));
+                assert_eq!(r1.map(f64::to_bits), r2.map(f64::to_bits));
             }
             (ComponentParams::Voltage { volts: v1 }, ComponentParams::Voltage { volts: v2 }) => {
                 assert_eq!(v1.to_bits(), v2.to_bits());
@@ -240,11 +265,12 @@ fn v3_rejects_unknown_fields_at_every_nesting_level() {
         // Parameterized variants reject wrong-variant fields
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor","ohms":10,"farads":1}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Capacitor","farads":1e-5,"value":1}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Inductor","henries":0.01,"ohms":2}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Voltage","volts":5,"amperes":1}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Current","amperes":1,"volts":1}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"StepVoltage","initial_volts":0,"final_volts":10,"transition_seconds":0,"step":{}}}],"wires":[]}}"#,
         // Unsupported kind
-        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Inductor","henries":1}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Transformer","turns_ratio":2}}],"wires":[]}}"#,
     ] {
         assert!(
             persistence::decode(invalid).is_err(),
@@ -273,6 +299,8 @@ fn v3_rejects_duplicate_json_keys_and_missing_required_parameters() {
         // Missing required parameters on each parameterized variant
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Resistor"}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Capacitor"}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Inductor"}}],"wires":[]}}"#,
+        r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Inductor","winding_ohms":2}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Voltage"}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"Current"}}],"wires":[]}}"#,
         r#"{"format":"cirtam","version":3,"circuit":{"connections":{"terminals":[[0,1]],"wires":[]},"components":[{"at":[0,0],"rotation":0,"params":{"kind":"StepVoltage","final_volts":10,"transition_seconds":0}}],"wires":[]}}"#,

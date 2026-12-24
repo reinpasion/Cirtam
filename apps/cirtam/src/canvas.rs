@@ -1,4 +1,5 @@
-use crate::app::{display_metric, Editor, Item, Tool};
+use crate::app::{Editor, Item, Tool};
+use crate::simulation_ui::metric_with_unit;
 use crate::wiring::{self, Target};
 use cirtam_core::{
     circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire},
@@ -91,7 +92,28 @@ impl View {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum CaptionPart {
+    Label,
+    Value,
+}
+
+impl CaptionPart {
+    fn set(self, c: &mut Component, offset: [f32; 2]) {
+        match self {
+            Self::Label => c.appearance.label_offset = Some(offset),
+            Self::Value => c.appearance.value_offset = Some(offset),
+        }
+    }
+}
+
 pub enum Drag {
+    Text {
+        index: usize,
+        part: CaptionPart,
+        grab: Vec2,
+        offset: [f32; 2],
+    },
     Segment {
         index: usize,
         start: Pos2,
@@ -143,49 +165,139 @@ fn wire_bounds(t: Transform, w: Wire) -> Rect {
     Rect::from_two_pos(t.screen(w.0), t.screen(w.1))
 }
 
-fn caption(c: &Component) -> String {
-    let value = match c.params {
-        ComponentParams::Resistor { ohms, .. } => Some(format!("{} Ω", display_metric(ohms))),
-        ComponentParams::Capacitor { farads } => Some(format!("{} F", display_metric(farads))),
-        ComponentParams::Voltage { volts } => Some(format!("{} V", display_metric(volts))),
+fn caption_value(c: &Component) -> Option<String> {
+    match c.params {
+        ComponentParams::Resistor { ohms, .. } => Some(metric_with_unit(ohms, "Ω")),
+        ComponentParams::Capacitor { farads } => Some(metric_with_unit(farads, "F")),
+        ComponentParams::Inductor { henries, .. } => Some(metric_with_unit(henries, "H")),
+        ComponentParams::Voltage { volts } => Some(metric_with_unit(volts, "V")),
         ComponentParams::StepVoltage {
             initial_volts,
             final_volts,
             transition_seconds,
         } => Some(format!(
-            "{}→{} V · {} s",
-            display_metric(initial_volts),
-            display_metric(final_volts),
-            display_metric(transition_seconds)
+            "{}→{} · {}",
+            metric_with_unit(initial_volts, "V"),
+            metric_with_unit(final_volts, "V"),
+            metric_with_unit(transition_seconds, "s")
         )),
-        ComponentParams::Current { amperes } => Some(format!("{} A", display_metric(amperes))),
+        ComponentParams::Current { amperes } => Some(metric_with_unit(amperes, "A")),
         ComponentParams::Ground {}
         | ComponentParams::Voltmeter {}
         | ComponentParams::Ammeter {} => None,
-    };
-    match (c.label.is_empty(), value) {
-        (true, Some(value)) => value,
-        (false, Some(value)) => format!("{} · {value}", c.label),
-        (false, None) => c.label.clone(),
-        (true, None) => String::new(),
     }
 }
 
-fn caption_pos(t: Transform, c: &Component, delta: Point) -> Pos2 {
-    t.screen(c.at.offset(delta)) + vec2(if c.rotation % 2 == 1 { 1.5 } else { 0.0 }, 0.78) * t.grid
+fn meter_value(editor: &Editor, index: usize, c: &Component) -> Option<String> {
+    let reading = editor.solution()?.readings.get(index)?;
+    match c.kind() {
+        Kind::Voltmeter => Some(metric_with_unit(reading.voltage, "V")),
+        Kind::Ammeter => reading.current.map(|i| metric_with_unit(i, "A")),
+        _ => None,
+    }
 }
 
-fn caption_font(component: &Component) -> FontId {
-    if component.kind().unit().is_some() {
-        FontId::monospace(12.0)
+fn rotated(v: Vec2, turns: u8) -> Vec2 {
+    match turns % 4 {
+        0 => v,
+        1 => vec2(-v.y, v.x),
+        2 => -v,
+        _ => vec2(v.y, -v.x),
+    }
+}
+
+struct CaptionBounds {
+    label: Rect,
+    value: Rect,
+}
+
+impl CaptionBounds {
+    fn at(&self, pos: Pos2) -> Option<(CaptionPart, Pos2)> {
+        if self.value.contains(pos) {
+            Some((CaptionPart::Value, self.value.center()))
+        } else if self.label.contains(pos) {
+            Some((CaptionPart::Label, self.label.center()))
+        } else {
+            None
+        }
+    }
+}
+
+// Share the measured text geometry between painting, click targets and box selection.
+fn component_caption(
+    painter: &Painter,
+    t: Transform,
+    c: &Component,
+    center: Pos2,
+    meter: Option<String>,
+    paint: Option<Color32>,
+) -> CaptionBounds {
+    let color = paint.unwrap_or(t.palette.ink);
+    let value_color = if meter.is_some() {
+        t.palette.wire
     } else {
-        FontId::proportional(12.0)
+        color
+    };
+    let label = (!c.appearance.hide_label && !c.label.is_empty())
+        .then(|| painter.layout_no_wrap(c.label.clone(), FontId::proportional(13.0), color));
+    let value = meter
+        .or_else(|| caption_value(c))
+        .filter(|_| !c.appearance.hide_value)
+        .map(|s| painter.layout_no_wrap(s, FontId::monospace(12.0), value_color));
+    let bold = vec2(1.0 / painter.ctx().pixels_per_point(), 0.0);
+    let l = label.as_ref().map_or(Vec2::ZERO, |g| g.size() + bold);
+    let v = value.as_ref().map_or(Vec2::ZERO, |g| g.size());
+    let both = label.is_some() && value.is_some();
+    let offset = 0.66 * t.grid + 4.0;
+    let (lp, vp) = if c.rotation % 2 == 1 {
+        let gap = if both {
+            (t.grid * 0.32).clamp(3.0, 10.0) + 4.0
+        } else {
+            0.0
+        };
+        let top = center + vec2(offset, -(l.y + gap + v.y) * 0.5);
+        (top, top + vec2(0.0, l.y + gap))
+    } else {
+        let gap = if both { 11.0 } else { 0.0 };
+        let left = center + vec2(-(l.x + gap + v.x) * 0.5, offset + l.y.max(v.y) * 0.5);
+        (
+            left - vec2(0.0, l.y * 0.5),
+            left + vec2(l.x + gap, -v.y * 0.5),
+        )
+    };
+    let manual = |xy: [f32; 2], size: Vec2| {
+        center + rotated(vec2(xy[0], xy[1]), c.rotation) * t.grid - size * 0.5
+    };
+    let lp = c.appearance.label_offset.map_or(lp, |xy| manual(xy, l));
+    let vp = c.appearance.value_offset.map_or(vp, |xy| manual(xy, v));
+    let mut bounds = CaptionBounds {
+        label: Rect::NOTHING,
+        value: Rect::NOTHING,
+    };
+    if let Some(g) = label {
+        bounds.label = Rect::from_min_size(lp, l);
+        if paint.is_some() {
+            // Synthesize bold from the bundled regular face by adding one device pixel.
+            painter.galley(lp, g.clone(), color);
+            painter.galley(lp + bold, g, color);
+        }
     }
+    if let Some(g) = value {
+        bounds.value = Rect::from_min_size(vp, v);
+        if paint.is_some() {
+            painter.galley(vp, g, value_color);
+        }
+    }
+    bounds
 }
 
-fn caption_bounds(painter: &Painter, t: Transform, c: &Component) -> Rect {
-    let galley = painter.layout_no_wrap(caption(c), caption_font(c), t.palette.ink);
-    Align2::CENTER_TOP.anchor_size(caption_pos(t, c, Point::default()), galley.size())
+fn caption_bounds(
+    painter: &Painter,
+    t: Transform,
+    c: &Component,
+    meter: Option<String>,
+) -> CaptionBounds {
+    component_caption(painter, t, c, t.screen(c.at), meter, None)
 }
 
 fn displayed_component<'a>(
@@ -210,7 +322,15 @@ fn hit(
     prefer_segment: bool,
 ) -> Option<Item> {
     for (i, c) in editor.circuit.components.iter().enumerate().rev() {
-        if caption_bounds(painter, t, displayed_component(editor, i, c)).contains(pos) {
+        if caption_bounds(
+            painter,
+            t,
+            displayed_component(editor, i, c),
+            meter_value(editor, i, c),
+        )
+        .at(pos)
+        .is_some()
+        {
             return Some(Item::Component(i));
         }
         if component_bounds(t, c, Point::default()).contains(pos) {
@@ -466,8 +586,41 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
     let mut route_highlight = None;
     if let Some(pos) = response.interact_pointer_pos().or(response.hover_pos()) {
         let point = t.snap(pos);
+        let text_at = |pos| {
+            editor
+                .circuit
+                .components
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, c)| {
+                    caption_bounds(&painter, t, c, None)
+                        .at(pos)
+                        .map(|(part, center)| (index, part, center))
+                })
+        };
+        let text_hit =
+            (editor.design() && matches!(editor.tool, Tool::Select) && editor.view.drag.is_none())
+                .then(|| text_at(pos))
+                .flatten();
+        let text_start = if editor.design()
+            && matches!(editor.tool, Tool::Select)
+            && response.drag_started_by(egui::PointerButton::Primary)
+        {
+            let start = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
+            text_at(start).map(|(index, part, center)| (index, part, start - center))
+        } else {
+            None
+        };
+        if matches!(editor.view.drag, Some(Drag::Text { .. }))
+            || (text_hit.is_some() && editor.view.drag.is_none() && response.hovered())
+        {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
         let target = target_at(&editor.circuit, t, point, pos);
-        let item = if response.clicked()
+        let item = if let Some((index, _, _)) = text_hit {
+            Some(Item::Component(index))
+        } else if response.clicked()
             || response.secondary_clicked()
             || (target.is_some() && matches!(editor.tool, Tool::Select) && editor.design())
         {
@@ -476,11 +629,13 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
             None
         };
         let select_target = || {
-            !additive
+            text_hit.is_none()
+                && !additive
                 && pos.distance(t.screen(point)) <= 7.0
                 && segment_middle(&editor.circuit, t, pos, item).is_none()
         };
         let overlapping = if (response.clicked() || target.is_some())
+            && text_hit.is_none()
             && editor.design()
             && matches!(editor.tool, Tool::Select | Tool::Wire(None))
             && !additive
@@ -533,6 +688,7 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
                 Tool::Place { kind, rotation } => {
                     let mut part = Component::new(kind, point);
                     part.rotation = rotation;
+                    part.label = crate::app::placement_label(&editor.circuit, kind);
                     if let Err(error) = editor.try_change(|c| wiring::add_component(c, part)) {
                         editor.notice = error;
                     }
@@ -578,8 +734,9 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
                     }
                     if let Some(Item::Component(index)) = item {
                         let component = &editor.circuit.components[index];
-                        if component.kind().unit().is_some()
-                            && caption_bounds(&painter, t, component).contains(pos)
+                        if caption_bounds(&painter, t, component, None)
+                            .at(pos)
+                            .is_some()
                         {
                             let now = ui.input(|input| input.time);
                             let delay = ui
@@ -612,7 +769,16 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
                 let selected_item = picked.map(|item| selection_item(&editor.circuit, item));
                 let move_group = editor.selection.len() > 1
                     && selected_item.is_some_and(|item| editor.selection.contains(&item));
-                editor.view.drag = Some(if let Some(index) = segment.filter(|_| !move_group) {
+                editor.view.drag = Some(if let Some((index, part, grab)) = text_start {
+                    editor.selection.clear();
+                    editor.selection.insert(Item::Component(index));
+                    Drag::Text {
+                        index,
+                        part,
+                        grab,
+                        offset: [0.0; 2],
+                    }
+                } else if let Some(index) = segment.filter(|_| !move_group) {
                     Drag::Segment {
                         index,
                         start,
@@ -638,6 +804,17 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
                 });
             }
             match &mut editor.view.drag {
+                Some(Drag::Text {
+                    index,
+                    grab,
+                    offset,
+                    ..
+                }) => {
+                    let c = &editor.circuit.components[*index];
+                    let local = rotated((pos - *grab - t.screen(c.at)) / t.grid, 4 - c.rotation);
+                    let local = local.clamp(Vec2::splat(-LIMIT as f32), Vec2::splat(LIMIT as f32));
+                    *offset = [local.x, local.y];
+                }
                 Some(Drag::Segment {
                     index,
                     start,
@@ -656,8 +833,10 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
             }
         }
     }
-    if matches!(editor.view.drag, Some(Drag::Segment { .. }))
-        && ui.input(|i| i.key_pressed(egui::Key::Escape))
+    if matches!(
+        editor.view.drag,
+        Some(Drag::Segment { .. } | Drag::Text { .. })
+    ) && ui.input(|i| i.key_pressed(egui::Key::Escape))
     {
         editor.view.drag = None;
     }
@@ -675,6 +854,14 @@ pub fn show(editor: &mut Editor, ui: &mut egui::Ui) -> egui::Response {
 
 fn finish_drag(editor: &mut Editor, painter: &Painter, t: Transform, drag: Drag) {
     match drag {
+        Drag::Text {
+            index,
+            part,
+            offset,
+            ..
+        } => {
+            editor.change(|c| part.set(&mut c.components[index], offset));
+        }
         Drag::Segment { index, steps, .. } => {
             match wiring::slide_segment(&editor.circuit, index, steps) {
                 Ok((circuit, index)) => {
@@ -715,11 +902,13 @@ fn finish_drag(editor: &mut Editor, painter: &Painter, t: Transform, drag: Drag)
                 }
             };
             for (i, component) in editor.circuit.components.iter().enumerate() {
-                let mut bounds = component_bounds(t, component, Point::default());
-                if !caption(component).is_empty() {
-                    bounds = bounds.union(caption_bounds(painter, t, component));
-                }
-                if matches(bounds) {
+                let text = caption_bounds(painter, t, component, None);
+                let body = component_bounds(t, component, Point::default());
+                if if start.x <= end.x {
+                    matches(body.union(text.label).union(text.value))
+                } else {
+                    matches(body) || matches(text.label) || matches(text.value)
+                } {
                     editor.selection.insert(Item::Component(i));
                 }
             }
@@ -803,33 +992,29 @@ fn draw(
         } else {
             t.palette.ink
         };
+        let mut preview;
+        let shown = match editor.view.drag {
+            Some(Drag::Text {
+                index,
+                part,
+                offset,
+                ..
+            }) if index == i => {
+                preview = c.clone();
+                part.set(&mut preview, offset);
+                &preview
+            }
+            _ => displayed_component(editor, i, c),
+        };
         draw_component(
             painter,
             t,
-            displayed_component(editor, i, c),
+            shown,
             Point::default(),
             color,
             highlights.get(&item).copied(),
+            meter_value(editor, i, c),
         );
-        if let Some(solution) = editor.solution() {
-            let reading = solution.readings[i];
-            let result = match c.kind() {
-                Kind::Voltmeter => Some(format!("{} V", display_metric(reading.voltage))),
-                Kind::Ammeter => reading
-                    .current
-                    .map(|current| format!("{} A", display_metric(current))),
-                _ => None,
-            };
-            if let Some(result) = result {
-                painter.text(
-                    caption_pos(t, c, Point::default()) + vec2(0.0, 15.0),
-                    Align2::CENTER_TOP,
-                    result,
-                    FontId::monospace(13.0),
-                    t.palette.wire,
-                );
-            }
-        }
     }
     let mut markers = HashMap::<Point, (bool, bool, usize)>::new();
     for (node, (point, count)) in wiring::counts(circuit) {
@@ -863,6 +1048,7 @@ fn draw(
                     &part,
                     Point::default(),
                     t.palette.wire.gamma_multiply(0.65),
+                    None,
                     None,
                 );
             }
@@ -968,6 +1154,7 @@ fn draw_component(
     delta: Point,
     color: Color32,
     pulse: Option<Color32>,
+    meter: Option<String>,
 ) {
     let center = t.screen(c.at.offset(delta));
     let axis = (center - t.screen(c.terminal(0).offset(delta))).normalized();
@@ -989,6 +1176,23 @@ fn draw_component(
             line(local(side * 2.0, 0.0), local(plate, 0.0));
             line(local(plate, -0.5), local(plate, 0.5));
         }
+    } else if kind == Kind::Inductor {
+        line(local(-2.0, 0.0), local(-0.72, 0.0));
+        line(local(0.72, 0.0), local(2.0, 0.0));
+        const ARCHES: usize = 4;
+        const SEGMENTS_PER_ARCH: usize = 12;
+        let rx = 0.72 / ARCHES as f32;
+        let ry = 0.28_f32;
+        let mut points = Vec::with_capacity(ARCHES * SEGMENTS_PER_ARCH + 1);
+        for arch in 0..ARCHES {
+            let cx = -0.72 + (arch as f32 * 2.0 + 1.0) * rx;
+            let start = usize::from(arch > 0);
+            for step in start..=SEGMENTS_PER_ARCH {
+                let angle = std::f32::consts::PI * (1.0 - step as f32 / SEGMENTS_PER_ARCH as f32);
+                points.push(local(cx + rx * angle.cos(), -ry * angle.sin()));
+            }
+        }
+        painter.add(egui::Shape::line(points, stroke));
     } else {
         line(local(-2.0, 0.0), local(-0.65, 0.0));
         line(local(0.65, 0.0), local(2.0, 0.0));
@@ -1053,11 +1257,5 @@ fn draw_component(
             );
         }
     }
-    painter.text(
-        caption_pos(t, c, delta),
-        Align2::CENTER_TOP,
-        caption(c),
-        caption_font(c),
-        color,
-    );
+    component_caption(painter, t, c, center, meter, Some(color));
 }

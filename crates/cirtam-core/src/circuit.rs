@@ -19,6 +19,7 @@ impl Point {
 pub enum Kind {
     Resistor,
     Capacitor,
+    Inductor,
     Voltage,
     StepVoltage,
     Current,
@@ -28,9 +29,10 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
         Self::Resistor,
         Self::Capacitor,
+        Self::Inductor,
         Self::Voltage,
         Self::StepVoltage,
         Self::Current,
@@ -43,6 +45,7 @@ impl Kind {
         match self {
             Self::Resistor => "Resistor",
             Self::Capacitor => "Capacitor",
+            Self::Inductor => "Inductor",
             Self::Voltage => "DC voltage source",
             Self::StepVoltage => "Step voltage source",
             Self::Current => "DC current source",
@@ -56,6 +59,7 @@ impl Kind {
         match self {
             Self::Resistor => Some("Ω"),
             Self::Capacitor => Some("F"),
+            Self::Inductor => Some("H"),
             Self::Voltage | Self::StepVoltage => Some("V"),
             Self::Current => Some("A"),
             _ => None,
@@ -66,6 +70,7 @@ impl Kind {
         match self {
             Self::Resistor => 1000.0,
             Self::Capacitor => 1e-5,
+            Self::Inductor => 1e-2,
             Self::Voltage => 5.0,
             Self::StepVoltage => 0.0,
             Self::Current => 0.001,
@@ -83,22 +88,28 @@ impl Kind {
         if self == Self::Capacitor && value <= 0.0 {
             return Err("Capacitance must be greater than zero.".into());
         }
+        if self == Self::Inductor && value <= 0.0 {
+            return Err("Inductance must be greater than zero.".into());
+        }
         Ok(())
     }
 
     pub fn parse_value(self, input: &str) -> Result<f64, String> {
         let input = input.trim();
-        let input = if self == Self::Capacitor {
-            input.strip_suffix('F').unwrap_or(input).trim_end()
-        } else {
-            input
-        };
-        let value = parse_si(input).ok_or_else(|| {
-            if self == Self::Capacitor {
-                "Enter capacitance in farads, such as 10 µF or 100 nF.".to_owned()
-            } else {
-                "Enter a number such as 4.7k or 2m.".to_owned()
+        let input = match self {
+            Self::Capacitor => input.strip_suffix('F').unwrap_or(input).trim_end(),
+            Self::Inductor => input.strip_suffix('H').unwrap_or(input).trim_end(),
+            Self::Resistor => input.strip_suffix(['Ω', 'Ω']).unwrap_or(input).trim_end(),
+            Self::Voltage | Self::StepVoltage => {
+                input.strip_suffix('V').unwrap_or(input).trim_end()
             }
+            Self::Current => input.strip_suffix('A').unwrap_or(input).trim_end(),
+            _ => input,
+        };
+        let value = parse_si(input).ok_or_else(|| match self {
+            Self::Capacitor => "Enter capacitance in farads, such as 10 µF or 100 nF.".to_owned(),
+            Self::Inductor => "Enter inductance in henries, such as 10 mH or 100 µH.".to_owned(),
+            _ => "Enter a number such as 4.7k or 2m.".to_owned(),
         })?;
         self.check_value(value)?;
         Ok(value)
@@ -108,7 +119,9 @@ impl Kind {
 /// Parses a finite, nonnegative time in seconds using the same SI prefixes as
 /// component values. A zero transition time is a valid instantaneous step.
 pub fn parse_seconds(input: &str) -> Result<f64, String> {
-    let value = parse_si(input.trim()).ok_or("Enter a time in seconds, such as 10m or 0.5.")?;
+    let input = input.trim();
+    let value = parse_si(input.strip_suffix('s').unwrap_or(input).trim_end())
+        .ok_or("Enter a time in seconds, such as 10 ms or 0.5 s.")?;
     if !value.is_finite() {
         return Err("Transition time must be finite and zero or greater.".into());
     }
@@ -118,18 +131,86 @@ pub fn parse_seconds(input: &str) -> Result<f64, String> {
     Ok(value)
 }
 
+/// Parses an optional finite, nonnegative winding resistance in ohms using the
+/// standard SI prefixes and an optional trailing `Ω` suffix. Blank input
+/// returns `Ok(None)` (ideal winding); explicit `0` returns `Ok(Some(0.0))`.
+pub fn parse_optional_winding_resistance(input: &str) -> Result<Option<f64>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let input = input
+        .strip_suffix('Ω')
+        .or_else(|| input.strip_suffix('Ω'))
+        .unwrap_or(input)
+        .trim_end();
+    let value = parse_si(input)
+        .ok_or("Enter winding resistance in ohms, such as 25 or 250 mΩ, or leave blank.")?;
+    if !value.is_finite() || value < 0.0 {
+        return Err("Winding resistance must be finite and zero or greater.".into());
+    }
+    Ok(Some(if value == 0.0 { 0.0 } else { value }))
+}
+
+/// Parses an optional finite, positive rated current in amperes using the
+/// standard SI prefixes and an optional trailing `A` suffix. Blank input
+/// returns `Ok(None)` (rating diagnostics disabled).
+pub fn parse_optional_rated_current(input: &str) -> Result<Option<f64>, String> {
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let input = input.strip_suffix('A').unwrap_or(input).trim_end();
+    let value = parse_si(input)
+        .ok_or("Enter rated current in amperes, such as 50 mA or 1.5 A, or leave blank.")?;
+    if !value.is_finite() || value <= 0.0 {
+        return Err("Rated current must be a finite number greater than zero.".into());
+    }
+    Ok(Some(value))
+}
+
+pub fn parse_power_rating(input: &str) -> Result<f64, String> {
+    let input = input.trim();
+    parse_si(input.strip_suffix('W').unwrap_or(input).trim_end())
+        .filter(|watts| watts.is_finite() && *watts > 0.0)
+        .ok_or_else(|| "Enter a positive power rating, such as 250 mW, or leave blank.".into())
+}
+
 fn parse_si(input: &str) -> Option<f64> {
-    let (number, multiplier) = match input.chars().last()? {
-        'p' => (&input[..input.len() - 1], 1e-12),
-        'n' => (&input[..input.len() - 1], 1e-9),
-        'u' | 'µ' | 'μ' => (&input[..input.char_indices().last()?.0], 1e-6),
-        'm' => (&input[..input.len() - 1], 1e-3),
-        'k' => (&input[..input.len() - 1], 1e3),
-        'M' => (&input[..input.len() - 1], 1e6),
-        'G' => (&input[..input.len() - 1], 1e9),
-        _ => (input, 1.0),
+    let (end, suffix) = input.char_indices().next_back()?;
+    let exponent = match suffix {
+        'p' => -12,
+        'n' => -9,
+        'u' | 'µ' | 'μ' => -6,
+        'm' => -3,
+        'k' => 3,
+        'M' => 6,
+        'G' => 9,
+        _ => 0,
     };
-    Some(number.trim_end().parse::<f64>().ok()? * multiplier)
+    let number = if exponent == 0 {
+        input
+    } else {
+        input[..end].trim_end()
+    };
+    // Apply the prefix before rounding to f64 so 10 µF and 1e-5 F agree.
+    let scaled = if exponent == 0 {
+        number.parse::<f64>().ok()?
+    } else {
+        let (base, power) = match number.split_once(['e', 'E']) {
+            Some((base, power)) => (base, power.parse::<i32>().ok()?),
+            None => (number, 0),
+        };
+        format!("{base}e{}", power.checked_add(exponent)?)
+            .parse::<f64>()
+            .ok()?
+    };
+    let mantissa = number.split(['e', 'E']).next().unwrap_or(number);
+    // Reject silent underflow where a nonzero input collapses to 0.0.
+    if scaled == 0.0 && mantissa.chars().any(|c| ('1'..='9').contains(&c)) {
+        return None;
+    }
+    Some(scaled)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -146,6 +227,13 @@ pub enum ComponentParams {
     },
     Capacitor {
         farads: f64,
+    },
+    Inductor {
+        henries: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        winding_ohms: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rated_amperes: Option<f64>,
     },
     Voltage {
         volts: f64,
@@ -168,6 +256,7 @@ impl ComponentParams {
         match self {
             Self::Resistor { .. } => Kind::Resistor,
             Self::Capacitor { .. } => Kind::Capacitor,
+            Self::Inductor { .. } => Kind::Inductor,
             Self::Voltage { .. } => Kind::Voltage,
             Self::StepVoltage { .. } => Kind::StepVoltage,
             Self::Current { .. } => Kind::Current,
@@ -187,6 +276,11 @@ impl ComponentParams {
             },
             Kind::Capacitor => Self::Capacitor {
                 farads: kind.default_value(),
+            },
+            Kind::Inductor => Self::Inductor {
+                henries: kind.default_value(),
+                winding_ohms: None,
+                rated_amperes: None,
             },
             Kind::Voltage => Self::Voltage {
                 volts: kind.default_value(),
@@ -255,6 +349,21 @@ impl ComponentParams {
         Ok(())
     }
 
+    pub fn validate_inductor_settings(
+        henries: f64,
+        winding_ohms: Option<f64>,
+        rated_amperes: Option<f64>,
+    ) -> Result<(), String> {
+        Kind::Inductor.check_value(henries)?;
+        if winding_ohms.is_some_and(|ohms| !ohms.is_finite() || ohms < 0.0) {
+            return Err("Winding resistance must be finite and zero or greater.".into());
+        }
+        if rated_amperes.is_some_and(|amps| !amps.is_finite() || amps <= 0.0) {
+            return Err("Rated current must be a finite number greater than zero.".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         match *self {
             Self::Resistor {
@@ -282,6 +391,11 @@ impl ComponentParams {
                 Ok(())
             }
             Self::Capacitor { farads } => Kind::Capacitor.check_value(farads),
+            Self::Inductor {
+                henries,
+                winding_ohms,
+                rated_amperes,
+            } => Self::validate_inductor_settings(henries, winding_ohms, rated_amperes),
             Self::Voltage { volts } => Kind::Voltage.check_value(volts),
             Self::StepVoltage {
                 initial_volts,
@@ -305,6 +419,26 @@ impl ComponentParams {
     }
 }
 
+/// Text centers in grid units relative to the unrotated component.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Appearance {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label_offset: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub value_offset: Option<[f32; 2]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_label: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hide_value: bool,
+}
+
+impl Appearance {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Component {
@@ -312,6 +446,8 @@ pub struct Component {
     pub rotation: u8,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub label: String,
+    #[serde(default, skip_serializing_if = "Appearance::is_default")]
+    pub appearance: Appearance,
     pub params: ComponentParams,
 }
 
@@ -338,6 +474,7 @@ impl Component {
             at,
             rotation: 0,
             label: String::new(),
+            appearance: Appearance::default(),
             params: ComponentParams::default_for(kind),
         }
     }
@@ -392,6 +529,21 @@ pub struct Circuit {
 }
 
 impl Circuit {
+    pub fn validate_inductor_settings(
+        henries: f64,
+        winding_ohms: Option<f64>,
+        rated_amperes: Option<f64>,
+    ) -> Result<(), String> {
+        Kind::Inductor.check_value(henries)?;
+        if winding_ohms.is_some_and(|ohms| !ohms.is_finite() || ohms < 0.0) {
+            return Err("Winding resistance must be finite and zero or greater.".into());
+        }
+        if rated_amperes.is_some_and(|amps| !amps.is_finite() || amps <= 0.0) {
+            return Err("Rated current must be a finite number greater than zero.".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         self.validate_geometry()?;
         for component in &self.components {
@@ -412,6 +564,17 @@ impl Circuit {
         for c in &self.components {
             if !point_within_grid(c.at) || c.rotation > 3 {
                 return Err("Invalid component position or rotation.".into());
+            }
+            for xy in [c.appearance.label_offset, c.appearance.value_offset]
+                .into_iter()
+                .flatten()
+            {
+                if xy
+                    .iter()
+                    .any(|v| !v.is_finite() || v.abs() > GRID_LIMIT as f32)
+                {
+                    return Err("Component text offset is outside the grid range.".into());
+                }
             }
         }
         for &Wire(a, b) in &self.wires {

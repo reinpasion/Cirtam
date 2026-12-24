@@ -18,9 +18,9 @@ pub const TRANSIENT_INIT_OPTIONS: [TransientInitialization; 2] = [
 pub const ACTIVE_RUN_ANALYSIS_BLOCKED_TIP: &str = "Stop the active simulation to change analysis.";
 pub const ACTIVE_RUN_INIT_BLOCKED_TIP: &str =
     "Stop the active simulation to change initialization.";
-pub const TRANSIENT_INIT_TOOLTIP: &str = "Choose how capacitors start at t = 0.\n\
-• Start at zero: all capacitors begin uncharged at 0 V.\n\
-• Start from DC operating point: finds steady-state voltages before t = 0 (capacitors open-circuit, step sources at their initial voltage).";
+pub const TRANSIENT_INIT_TOOLTIP: &str = "Choose how reactive components start at t = 0.\n\
+• Start at zero: all capacitors begin uncharged at 0 V and all inductors begin at 0 A.\n\
+• Start from DC operating point: finds steady-state conditions before t = 0 (capacitors open-circuit, ideal inductors zero-voltage branches, step sources at their initial voltage).";
 
 pub fn transient_initialization_label(init: TransientInitialization) -> &'static str {
     match init {
@@ -31,9 +31,11 @@ pub fn transient_initialization_label(init: TransientInitialization) -> &'static
 
 pub fn transient_initialization_tooltip(init: TransientInitialization) -> &'static str {
     match init {
-        TransientInitialization::Zero => "Start every capacitor uncharged at 0 V (default).",
+        TransientInitialization::Zero => {
+            "Start every capacitor uncharged at 0 V and every inductor at 0 A (default)."
+        }
         TransientInitialization::DcOperatingPoint => {
-            "Solve the pre-switch DC operating point at t = 0⁻ with capacitors open-circuited and step sources at their initial voltage."
+            "Solve the pre-switch DC operating point at t = 0⁻ with capacitors open-circuited, ideal inductors as zero-voltage branches (or winding resistance), and step sources at their initial voltage."
         }
     }
 }
@@ -66,17 +68,17 @@ pub fn analysis_preference_tooltip(
     match preference {
         AnalysisPreference::Auto => match auto_resolved {
             AnalysisKind::DcOperatingPoint => {
-                "Automatically selects DC Operating Point for this circuit. Switches to Transient if you add a capacitor or step voltage source."
+                "Automatically selects DC Operating Point for this circuit. Switches to Transient if you add a capacitor, inductor, or step voltage source."
             }
             AnalysisKind::Transient => {
-                "Automatically selects Transient because this circuit contains a capacitor or step voltage source."
+                "Automatically selects Transient because this circuit contains a capacitor, inductor, or step voltage source."
             }
         },
         AnalysisPreference::DcOperatingPoint => {
-            "Finds steady-state DC voltages and currents. Ideal capacitors act as open circuits (0 A)."
+            "Finds steady-state DC voltages and currents. Ideal capacitors act as open circuits (0 A) and ideal inductors act as zero-voltage branches (or their winding resistance)."
         }
         AnalysisPreference::Transient => {
-            "Simulates how voltages and currents change over time from the selected capacitor initialization."
+            "Simulates how voltages and currents change over time from the selected initialization."
         }
     }
 }
@@ -262,7 +264,7 @@ fn step_points(samples: impl Iterator<Item = Pos2>) -> Vec<Pos2> {
     points
 }
 
-fn metric_with_unit(value: f64, unit: &str) -> String {
+pub(crate) fn metric_with_unit(value: f64, unit: &str) -> String {
     let magnitude = value.abs();
     let (scale, prefix) = if magnitude != 0.0 && (1e-12..1e12).contains(&magnitude) {
         [
@@ -322,14 +324,18 @@ fn component_has_current(kind: Kind) -> bool {
 fn default_priority(kind: Kind, analysis: AnalysisKind) -> u8 {
     match analysis {
         AnalysisKind::Transient => match kind {
-            Kind::Capacitor => 0,
+            Kind::Capacitor | Kind::Inductor => 0,
             Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 1,
             Kind::StepVoltage | Kind::Voltage | Kind::Current => 2,
             Kind::Ground => 3,
         },
         AnalysisKind::DcOperatingPoint => match kind {
             Kind::Resistor | Kind::Voltmeter | Kind::Ammeter => 0,
-            Kind::Voltage | Kind::Current | Kind::StepVoltage | Kind::Capacitor => 1,
+            Kind::Voltage
+            | Kind::Current
+            | Kind::StepVoltage
+            | Kind::Capacitor
+            | Kind::Inductor => 1,
             Kind::Ground => 2,
         },
     }
@@ -426,10 +432,12 @@ impl TraceSelection {
             .enumerate()
             .min_by_key(|(_, part)| default_priority(part.kind(), analysis))
             .map_or(0, |(index, _)| index);
-        Self {
-            component,
-            current: false,
-        }
+        let current = analysis == AnalysisKind::Transient
+            && circuit
+                .components
+                .get(component)
+                .is_some_and(|part| part.kind() == Kind::Inductor);
+        Self { component, current }
     }
 
     pub fn show(
@@ -467,6 +475,7 @@ impl TraceSelection {
             .default_width(360.0)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
+                    let previous_component = self.component;
                     egui::ComboBox::from_id_salt("trace-component")
                         .selected_text(name(self.component))
                         .show_ui(ui, |ui| {
@@ -474,6 +483,15 @@ impl TraceSelection {
                                 ui.selectable_value(&mut self.component, index, name(index));
                             }
                         });
+                    if self.component != previous_component
+                        && snapshot.analysis == AnalysisKind::Transient
+                    {
+                        match circuit.components[self.component].kind() {
+                            Kind::Inductor => self.current = true,
+                            Kind::Capacitor => self.current = false,
+                            _ => {}
+                        }
+                    }
                     ui.selectable_value(&mut self.current, false, "Voltage");
                     ui.add_enabled_ui(has_current, |ui| {
                         ui.selectable_value(&mut self.current, true, "Current")
@@ -1162,5 +1180,284 @@ mod tests {
             format_cursor_readout(1.0000001, 2.5, "V", 1.0000001, 1.0000002),
             "At 1.0000001 s: 2.5 V"
         );
+    }
+
+    #[test]
+    fn inductor_trace_selection_prefers_current_supports_discharge_and_updates_tooltips() {
+        use crate::simulation::{self, Run, State};
+        use cirtam_core::circuit::{Component, ComponentParams, Point, Wire};
+        use cirtam_core::topology::Connections;
+        use std::time::{Duration, Instant};
+
+        assert!(TRANSIENT_INIT_TOOLTIP.contains("inductors"));
+        assert!(transient_initialization_tooltip(TransientInitialization::Zero).contains("0 A"));
+        assert!(
+            transient_initialization_tooltip(TransientInitialization::DcOperatingPoint)
+                .contains("inductors")
+        );
+        assert!(
+            analysis_preference_tooltip(AnalysisPreference::Auto, AnalysisKind::Transient)
+                .contains("inductor")
+        );
+        assert!(analysis_preference_tooltip(
+            AnalysisPreference::DcOperatingPoint,
+            AnalysisKind::DcOperatingPoint
+        )
+        .contains("inductors"));
+
+        // Reference Circuit C: StepVoltage (10 -> 0 V) -- 100 Ω -- 10 mH -- Ground.
+        let mut src = Component::new(Kind::StepVoltage, Point(-6, 0));
+        src.rotation = 1;
+        src.params = ComponentParams::StepVoltage {
+            initial_volts: 10.0,
+            final_volts: 0.0,
+            transition_seconds: 0.0,
+        };
+        let mut r = Component::new(Kind::Resistor, Point(0, -2));
+        r.params = ComponentParams::Resistor {
+            ohms: 100.0,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
+        let mut l = Component::new(Kind::Inductor, Point(6, 0));
+        l.rotation = 1;
+        l.label = "L1".into();
+        let mut g = Component::new(Kind::Ground, Point(0, 6));
+        g.rotation = 1;
+        let circuit = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                ..Default::default()
+            },
+            components: vec![src, r, l, g],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        };
+
+        // Initial trace prefers inductor Current in Transient and Voltage in DC.
+        let mut transient_sel = TraceSelection::for_circuit(&circuit, AnalysisKind::Transient);
+        assert_eq!(transient_sel.component, 2);
+        assert!(transient_sel.current);
+        let dc_sel = TraceSelection::for_circuit(&circuit, AnalysisKind::DcOperatingPoint);
+        assert_eq!(dc_sel.component, 1);
+        assert!(!dc_sel.current);
+
+        // Run Reference Circuit C discharge and verify plot samples & hover readouts.
+        let settings = simulation::Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            timestep: 10e-6,
+            end: 50e-6,
+            ..simulation::Settings::default()
+        };
+        let analysis = settings.analysis.resolve(&circuit);
+        assert_eq!(analysis, AnalysisKind::Transient);
+        let mut run = Run::start(circuit.clone(), analysis, &settings).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            run.poll();
+            if run.snapshot.state == State::Completed {
+                break;
+            }
+            assert!(Instant::now() < deadline, "RL discharge did not complete");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        let current_values = trace_values(&run.snapshot, 2, true);
+        let voltage_values = trace_values(&run.snapshot, 2, false);
+        assert_eq!(current_values.len(), 5);
+        assert!((current_values[0].0 - 10e-6).abs() < 1e-12);
+        assert!((current_values[0].1 - 1.0 / 11.0).abs() < 1e-12);
+        assert!((voltage_values[0].1 + 100.0 / 11.0).abs() < 1e-12);
+        assert_eq!(
+            format_cursor_readout(
+                current_values[0].0,
+                current_values[0].1,
+                "A",
+                current_values[0].0,
+                current_values.last().unwrap().0,
+            ),
+            "At 10 µs: 90.909091 mA"
+        );
+        assert_eq!(
+            format_cursor_readout(
+                voltage_values[0].0,
+                voltage_values[0].1,
+                "V",
+                voltage_values[0].0,
+                voltage_values.last().unwrap().0,
+            ),
+            "At 10 µs: -9.090909 V"
+        );
+
+        // Manual switch to Voltage on the same inductor is preserved across plot frames.
+        transient_sel.current = false;
+        let ctx = egui::Context::default();
+        let workspace = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            transient_sel.show(ctx, workspace, &circuit, &run.snapshot);
+        });
+        assert_eq!(transient_sel.component, 2);
+        assert!(!transient_sel.current);
+
+        // Reversed current polarity renders finite plot points and signed hover readout.
+        let reversed_values = [(10e-6, -1.0 / 11.0), (20e-6, -10.0 / 121.0)];
+        let rect = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(100.0, 50.0));
+        let rev_points = trace_points(
+            AnalysisKind::Transient,
+            &reversed_values,
+            10e-6,
+            20e-6,
+            -1.0 / 11.0,
+            -10.0 / 121.0,
+            rect,
+        );
+        assert!(rev_points
+            .iter()
+            .all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert_eq!(
+            format_cursor_readout(10e-6, -1.0 / 11.0, "A", 10e-6, 20e-6),
+            "At 10 µs: -90.909091 mA"
+        );
+    }
+
+    #[test]
+    fn mixed_rlc_plot_selection_defaults_inductor_to_current_and_capacitor_to_voltage() {
+        use crate::simulation::{self, Run, State};
+        use cirtam_core::circuit::{Component, ComponentParams, Point, Wire};
+        use cirtam_core::topology::Connections;
+        use std::time::{Duration, Instant};
+
+        // V (10 V) -- R (100 Ω) -- (L1 || C1) -- Ground.
+        let mut src = Component::new(Kind::Voltage, Point(-6, 0));
+        src.rotation = 1;
+        src.params = ComponentParams::Voltage { volts: 10.0 };
+        let mut r = Component::new(Kind::Resistor, Point(0, -2));
+        r.params = ComponentParams::Resistor {
+            ohms: 100.0,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
+        let mut l = Component::new(Kind::Inductor, Point(6, 0));
+        l.rotation = 1;
+        l.label = "L1".into();
+        let mut c = Component::new(Kind::Capacitor, Point(12, 0));
+        c.rotation = 1;
+        c.label = "C1".into();
+        let mut g = Component::new(Kind::Ground, Point(0, 6));
+        g.rotation = 1;
+        let circuit = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6, 7], vec![8]],
+                wires: vec![[0, 2], [3, 4], [4, 6], [1, 8], [5, 8], [7, 8]],
+                ..Default::default()
+            },
+            components: vec![src, r, l, c, g],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(6, -2), Point(12, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(6, 2), Point(0, 4)),
+                Wire(Point(12, 2), Point(0, 4)),
+            ],
+        };
+
+        let settings = simulation::Settings {
+            timestep: 10e-6,
+            end: 30e-6,
+            ..simulation::Settings::default()
+        };
+        let mut run = Run::start(circuit.clone(), AnalysisKind::Transient, &settings).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            run.poll();
+            if run.snapshot.state == State::Completed {
+                break;
+            }
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // Starts on L1 (index 2) with Current selected.
+        let mut sel = TraceSelection::for_circuit(&circuit, AnalysisKind::Transient);
+        assert_eq!(sel.component, 2);
+        assert!(sel.current);
+
+        let ctx = egui::Context::default();
+        let workspace = egui::Rect::from_min_size(pos2(0.0, 0.0), vec2(800.0, 600.0));
+        let click_text = |sel: &mut TraceSelection, needle: &str| {
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run(egui::RawInput::default(), |ctx| {
+                    sel.show(ctx, workspace, &circuit, &run.snapshot);
+                });
+            }
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == needle => {
+                        Some(egui::Rect::from_min_size(t.pos, t.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text {needle}"));
+            for pressed in [true, false] {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        events: vec![
+                            egui::Event::PointerMoved(pos),
+                            egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: egui::Modifiers::NONE,
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                    |ctx| sel.show(ctx, workspace, &circuit, &run.snapshot),
+                );
+            }
+        };
+
+        // Switch dropdown from L1 -> C1: defaults to Voltage.
+        click_text(&mut sel, "L1");
+        click_text(&mut sel, "C1");
+        assert_eq!(sel.component, 3);
+        assert!(!sel.current);
+
+        // Manually toggle C1 to Current -> preserved across refresh frames.
+        click_text(&mut sel, "Current");
+        assert!(sel.current);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                sel.show(ctx, workspace, &circuit, &run.snapshot);
+            });
+            assert_eq!(sel.component, 3);
+            assert!(sel.current);
+        }
+
+        // Switch C1 -> L1: defaults to Current; manual toggle to Voltage stays preserved across refreshes.
+        click_text(&mut sel, "C1");
+        click_text(&mut sel, "L1");
+        assert_eq!(sel.component, 2);
+        assert!(sel.current);
+        click_text(&mut sel, "Voltage");
+        assert!(!sel.current);
+        for _ in 0..3 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                sel.show(ctx, workspace, &circuit, &run.snapshot);
+            });
+            assert_eq!(sel.component, 2);
+            assert!(!sel.current);
+        }
     }
 }

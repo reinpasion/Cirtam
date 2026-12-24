@@ -214,6 +214,26 @@ fn auto_analysis_updates_when_transient_components_are_added_and_removed() {
         AnalysisPreference::Auto.resolve(&circuit),
         AnalysisKind::DcOperatingPoint
     );
+
+    // Adding an Inductor switches Auto to Transient while manual DC stays DC; removing restores DC.
+    circuit
+        .components
+        .push(Component::new(Kind::Inductor, Point(20, 8)));
+    circuit.connections.terminals.push(vec![54, 55]);
+    assert_eq!(
+        AnalysisPreference::Auto.resolve(&circuit),
+        AnalysisKind::Transient
+    );
+    assert_eq!(
+        AnalysisPreference::DcOperatingPoint.resolve(&circuit),
+        AnalysisKind::DcOperatingPoint
+    );
+    circuit.components.pop();
+    circuit.connections.terminals.pop();
+    assert_eq!(
+        AnalysisPreference::Auto.resolve(&circuit),
+        AnalysisKind::DcOperatingPoint
+    );
 }
 
 #[test]
@@ -493,6 +513,8 @@ fn reading_power_normalizes_negative_zero_and_handles_ground_and_overflow() {
         voltage: -10.0,
         current: Some(0.0),
         resistor_power: None,
+        inductor_energy: None,
+        inductor_winding_power: None,
     };
     let zero_power = reversed_cap.power().unwrap();
     assert_eq!(zero_power, 0.0);
@@ -502,6 +524,8 @@ fn reading_power_normalizes_negative_zero_and_handles_ground_and_overflow() {
         voltage: 10.0,
         current: Some(-0.005),
         resistor_power: None,
+        inductor_energy: None,
+        inductor_winding_power: None,
     };
     near(delivered.power().unwrap(), -0.05);
 
@@ -509,6 +533,8 @@ fn reading_power_normalizes_negative_zero_and_handles_ground_and_overflow() {
         voltage: 0.0,
         current: None,
         resistor_power: None,
+        inductor_energy: None,
+        inductor_winding_power: None,
     };
     assert_eq!(ground.power(), None);
 
@@ -516,6 +542,8 @@ fn reading_power_normalizes_negative_zero_and_handles_ground_and_overflow() {
         voltage: 1e200,
         current: Some(1e200),
         resistor_power: None,
+        inductor_energy: None,
+        inductor_winding_power: None,
     };
     assert!(overflow.power().unwrap().is_infinite());
 }

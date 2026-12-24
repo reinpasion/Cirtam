@@ -235,6 +235,10 @@ mod tests {
             [Action::Place(Kind::Capacitor)]
         ));
         assert!(matches!(
+            suggestions("inductor", true).as_slice(),
+            [Action::Place(Kind::Inductor)]
+        ));
+        assert!(matches!(
             suggestions("step", true).as_slice(),
             [Action::Place(Kind::StepVoltage)]
         ));

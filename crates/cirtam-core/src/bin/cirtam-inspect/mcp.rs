@@ -51,7 +51,7 @@ fn respond(request: &Value) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools": [{
             "name": TOOL,
-            "description": "Inspect electrical nets, diagnostics, and DC operating-point readings (voltage, current, and signed power) in one saved Cirtam circuit. DC operating-point analysis only; transient analysis is not supported in cirtam-inspect.",
+            "description": "Inspect electrical nets, diagnostics, and DC operating-point readings (voltage, current, signed power, and inductor stored energy/winding loss when applicable) in one saved Cirtam circuit. DC operating-point analysis only; transient analysis is not supported in cirtam-inspect.",
             "inputSchema": {
                 "type": "object",
                 "properties": {"path": {"type": "string", "description": "Local .crtm file path"}},

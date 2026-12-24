@@ -7,14 +7,15 @@ use crate::circuit::{Circuit, ComponentParams, Kind};
 use crate::diagnostics::{Diagnostic, Location};
 use crate::solver::{self, Solution};
 
-/// How capacitor voltages are initialized at `t = 0` before the first transient step.
+/// How reactive component state is initialized at `t = 0` before the first transient step.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TransientInitialization {
-    /// Start every capacitor uncharged at 0 V (default).
+    /// Start every capacitor uncharged at 0 V and every inductor at 0 A (default).
     #[default]
     Zero,
-    /// Solve the pre-switch DC operating point at `t = 0⁻` with capacitors open-circuited
-    /// and `StepVoltage` sources evaluated at `initial_volts`.
+    /// Solve the pre-switch DC operating point at `t = 0⁻` with capacitors open-circuited,
+    /// ideal inductors as zero-voltage branches (or their winding resistance), and
+    /// `StepVoltage` sources evaluated at `initial_volts`.
     DcOperatingPoint,
 }
 
@@ -37,10 +38,11 @@ impl TransientConfig {
     }
 }
 
-/// Per-run transient state. Starts at `t = 0` with capacitor voltages initialized
-/// according to the selected `TransientInitialization` (`0 V` by default).
+/// Per-run transient state. Starts at `t = 0` with capacitor voltages and inductor
+/// currents initialized according to the selected `TransientInitialization`
+/// (`0 V` and `0 A` by default).
 ///
-/// Capacitor history is keyed by the zero-based index in the run circuit's
+/// Reactive history is keyed by the zero-based index in the run circuit's
 /// `Circuit::components`. Keep the component order fixed for the run.
 #[derive(Clone, Debug, PartialEq)]
 pub struct TransientState {
@@ -48,6 +50,8 @@ pub struct TransientState {
     last_step_time: f64,
     time_roundoff: f64,
     capacitor_voltages: Vec<Option<f64>>,
+    inductor_currents: Vec<Option<f64>>,
+    retained_warnings: Vec<Diagnostic>,
 }
 
 impl TransientState {
@@ -61,18 +65,27 @@ impl TransientState {
                 .iter()
                 .map(|component| (component.kind() == Kind::Capacitor).then_some(0.0))
                 .collect(),
+            inductor_currents: circuit
+                .components
+                .iter()
+                .map(|component| (component.kind() == Kind::Inductor).then_some(0.0))
+                .collect(),
+            retained_warnings: Vec::new(),
         }
     }
 
     /// Creates a transient state at `t = 0` using the requested initialization mode.
     ///
-    /// - [`TransientInitialization::Zero`] starts every capacitor at `0 V`.
+    /// - [`TransientInitialization::Zero`] starts every capacitor at `0 V` and every
+    ///   inductor at `0 A`.
     /// - [`TransientInitialization::DcOperatingPoint`] solves the pre-switch DC
-    ///   operating point at `t = 0⁻` (capacitors open-circuited, `StepVoltage` held at
-    ///   `initial_volts`) and initializes each capacitor from `V(terminal 1) - V(terminal 2)`.
+    ///   operating point at `t = 0⁻` (capacitors open-circuited, ideal inductors as
+    ///   zero-voltage branches, non-ideal inductors with their `winding_ohms`, and
+    ///   `StepVoltage` held at `initial_volts`) and initializes each capacitor from
+    ///   `V(terminal 1) - V(terminal 2)` and each inductor from its signed branch current.
     ///   Non-fatal diagnostics from a successful pre-switch solve (such as resistor
-    ///   overloads or non-resistor power overflows) do not block startup and are not
-    ///   retained after stepping begins, matching latest-step diagnostic semantics.
+    ///   overloads, inductor overcurrent, or derived power overflows) do not block startup
+    ///   and are not retained after stepping begins, matching latest-step diagnostic semantics.
     ///
     /// Returns `Err(diagnostics)` without constructing a state if DC initialization fails.
     pub fn with_initialization(
@@ -94,10 +107,24 @@ impl TransientState {
             .zip(&solution.readings)
             .enumerate()
         {
-            if component.kind() == Kind::Capacitor {
-                state
-                    .commit_capacitor_voltage(index, reading.voltage)
-                    .map_err(|error| vec![error])?;
+            match component.kind() {
+                Kind::Capacitor => {
+                    state
+                        .commit_capacitor_voltage(index, reading.voltage)
+                        .map_err(|error| vec![error])?;
+                }
+                Kind::Inductor => {
+                    let current = reading.current.ok_or_else(|| {
+                        vec![Diagnostic::serious(
+                            Some(Location::Component(index)),
+                            "The solved inductor current is missing.",
+                        )]
+                    })?;
+                    state
+                        .commit_inductor_current(index, current)
+                        .map_err(|error| vec![error])?;
+                }
+                _ => {}
             }
         }
         Ok(state)
@@ -109,12 +136,18 @@ impl TransientState {
         self.capacitor_voltages.get(index).copied().flatten()
     }
 
+    /// Returns the previous signed branch current (terminal 1 to terminal 2) for an inductor.
+    /// Non-inductor and out-of-range indices return `None`.
+    pub fn inductor_current(&self, index: usize) -> Option<f64> {
+        self.inductor_currents.get(index).copied().flatten()
+    }
+
     /// Solves at current time plus one fixed timestep using Backward Euler.
     /// Pass the run circuit used to initialize this state and the run's fixed timestep.
-    /// Readings follow circuit component order. A resistor power-rating violation
-    /// still returns `Ok(Solution)` with a serious diagnostic at that resistor and
-    /// commits the new time and capacitor state. A failed solve returns `Err` and
-    /// leaves the state unchanged.
+    /// Readings follow circuit component order. A resistor power-rating or inductor
+    /// rated-current violation still returns `Ok(Solution)` with a serious diagnostic
+    /// at that component and commits the new time and reactive state. A failed solve
+    /// returns `Err` and leaves the state unchanged.
     pub fn step_backward_euler(
         &mut self,
         circuit: &Circuit,
@@ -178,7 +211,7 @@ impl TransientState {
             config,
             evaluation_time: next_time,
         };
-        let solution = solver::solve_linear(circuit, solver::SolveMode::TransientStep(step))?;
+        let (mut solution, impulse_warnings) = solver::solve_transient_step(circuit, step)?;
         let mut next_state = self.clone();
         for (index, (component, reading)) in circuit
             .components
@@ -186,11 +219,32 @@ impl TransientState {
             .zip(&solution.readings)
             .enumerate()
         {
-            if component.kind() == Kind::Capacitor {
-                next_state
-                    .commit_capacitor_voltage(index, reading.voltage)
-                    .map_err(|error| vec![error])?;
+            match component.kind() {
+                Kind::Capacitor => {
+                    next_state
+                        .commit_capacitor_voltage(index, reading.voltage)
+                        .map_err(|error| vec![error])?;
+                }
+                Kind::Inductor => {
+                    let current = reading.current.ok_or_else(|| {
+                        vec![Diagnostic::serious(
+                            Some(Location::Component(index)),
+                            "The solved inductor current is missing.",
+                        )]
+                    })?;
+                    next_state
+                        .commit_inductor_current(index, current)
+                        .map_err(|error| vec![error])?;
+                }
+                _ => {}
             }
+        }
+        if self.time_seconds == 0.0 {
+            next_state.retained_warnings = impulse_warnings;
+        } else {
+            solution
+                .diagnostics
+                .extend(self.retained_warnings.iter().cloned());
         }
         next_state.time_seconds = next_time;
         next_state.last_step_time = next_time;
@@ -262,6 +316,76 @@ impl TransientState {
         *previous_voltage = voltage;
         Ok(())
     }
+
+    /// Calculates the Backward Euler companion terms for an inductor using the run
+    /// circuit and previous branch current without mutating history.
+    pub fn backward_euler_inductor(
+        &self,
+        circuit: &Circuit,
+        config: TransientConfig,
+        index: usize,
+    ) -> Result<InductorCompanion, Diagnostic> {
+        let location = Some(Location::Component(index));
+        let invalid_index =
+            || Diagnostic::serious(location, "No transient inductor at this component index.");
+        let previous_current = self.inductor_current(index).ok_or_else(invalid_index)?;
+        let (henries, winding_ohms, rated_amperes) = circuit
+            .components
+            .get(index)
+            .and_then(|component| match component.params {
+                ComponentParams::Inductor {
+                    henries,
+                    winding_ohms,
+                    rated_amperes,
+                } => Some((henries, winding_ohms, rated_amperes)),
+                _ => None,
+            })
+            .ok_or_else(invalid_index)?;
+        ComponentParams::validate_inductor_settings(henries, winding_ohms, rated_amperes)
+            .map_err(|error| Diagnostic::serious(location, error))?;
+        let inductive_ohms = henries / config.timestep_seconds;
+        let effective_ohms = inductive_ohms + winding_ohms.unwrap_or(0.0);
+        let history_volts = -inductive_ohms * previous_current;
+        if inductive_ohms == 0.0
+            || !inductive_ohms.is_finite()
+            || !effective_ohms.is_finite()
+            || !history_volts.is_finite()
+        {
+            return Err(Diagnostic::serious(
+                location,
+                "The Backward Euler inductor terms exceed the numeric range.",
+            ));
+        }
+        Ok(InductorCompanion {
+            effective_ohms,
+            history_volts,
+        })
+    }
+
+    /// Records the finite signed branch current (terminal 1 to terminal 2) after a
+    /// successful solve.
+    pub fn commit_inductor_current(
+        &mut self,
+        index: usize,
+        current: f64,
+    ) -> Result<(), Diagnostic> {
+        let location = Some(Location::Component(index));
+        let previous_current = self
+            .inductor_currents
+            .get_mut(index)
+            .and_then(Option::as_mut)
+            .ok_or_else(|| {
+                Diagnostic::serious(location, "No transient inductor at this component index.")
+            })?;
+        if !current.is_finite() {
+            return Err(Diagnostic::serious(
+                location,
+                "The solved inductor current must be finite.",
+            ));
+        }
+        *previous_current = current;
+        Ok(())
+    }
 }
 
 /// Backward Euler terms for `i_next = G * v_next + i_history`, where voltage
@@ -272,4 +396,14 @@ pub struct CapacitorCompanion {
     pub conductance_siemens: f64,
     /// Signed current offset `i_history = -G * v_previous`.
     pub history_current_amps: f64,
+}
+
+/// Backward Euler terms for `v_next = R_eff * i_next + v_history`, where voltage
+/// is terminal 1 minus terminal 2 and positive current flows from 1 to 2.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct InductorCompanion {
+    /// `R_eff = L / dt + R_w`.
+    pub effective_ohms: f64,
+    /// Signed history voltage `v_history = -(L / dt) * i_previous`.
+    pub history_volts: f64,
 }

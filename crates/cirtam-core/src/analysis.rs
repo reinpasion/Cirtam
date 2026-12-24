@@ -10,7 +10,7 @@ use crate::circuit::{Circuit, Kind};
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AnalysisPreference {
     /// Choose `Transient` when the circuit contains time-dependent components
-    /// (`Capacitor` or `StepVoltage`), otherwise `DcOperatingPoint`.
+    /// (`Capacitor`, `Inductor`, or `StepVoltage`), otherwise `DcOperatingPoint`.
     #[default]
     Auto,
     /// Explicitly request steady-state DC operating-point analysis.
@@ -39,14 +39,16 @@ impl AnalysisPreference {
 
 /// Centralized automatic analysis selection policy.
 ///
-/// Circuits containing a `Capacitor` or `StepVoltage` resolve to `Transient`;
-/// all other currently supported circuits resolve to `DcOperatingPoint`.
+/// Circuits containing a `Capacitor`, `Inductor`, or `StepVoltage` resolve to
+/// `Transient`; all other currently supported circuits resolve to
+/// `DcOperatingPoint`.
 pub fn auto_analysis(circuit: &Circuit) -> AnalysisKind {
-    if circuit
-        .components
-        .iter()
-        .any(|part| matches!(part.kind(), Kind::Capacitor | Kind::StepVoltage))
-    {
+    if circuit.components.iter().any(|part| {
+        matches!(
+            part.kind(),
+            Kind::Capacitor | Kind::Inductor | Kind::StepVoltage
+        )
+    }) {
         AnalysisKind::Transient
     } else {
         AnalysisKind::DcOperatingPoint

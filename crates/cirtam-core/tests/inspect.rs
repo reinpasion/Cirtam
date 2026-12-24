@@ -534,6 +534,315 @@ fn inspector_cli_communicates_dc_only_scope_and_rejects_unsupported_flags() {
     }
 }
 
+#[test]
+fn inspector_cli_and_mcp_report_inductor_dc_fields_diagnostics_and_overflow() {
+    use cirtam_core::circuit::{Circuit, Component, ComponentParams, Kind, Point, Wire};
+    use cirtam_core::persistence;
+    use cirtam_core::topology::Connections;
+
+    let series_rl = |volts: f64, ohms: f64, inductor_params: ComponentParams| {
+        let mut src = Component::new(Kind::Voltage, Point(-6, 0));
+        src.rotation = 1;
+        src.params = ComponentParams::Voltage { volts };
+        let mut r = Component::new(Kind::Resistor, Point(0, -2));
+        r.params = ComponentParams::Resistor {
+            ohms,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
+        let mut l = Component::new(Kind::Inductor, Point(6, 0));
+        l.rotation = 1;
+        l.label = "L1".into();
+        l.params = inductor_params;
+        let mut g = Component::new(Kind::Ground, Point(0, 6));
+        g.rotation = 1;
+        Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                ..Default::default()
+            },
+            components: vec![src, r, l, g],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        }
+    };
+
+    // Start one MCP stdio server to verify exact CLI == MCP parity across all inductor fixtures.
+    let mut server = Command::new(INSPECTOR)
+        .arg("--mcp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = server.stdin.take().unwrap();
+    let stdout = server.stdout.take().unwrap();
+    let (send, receive) = mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if send.send(line.unwrap()).is_err() {
+                break;
+            }
+        }
+    });
+    let mut next_id = 1_u64;
+    let mut mcp_inspect = |path: &Path| -> Value {
+        let id = next_id;
+        next_id += 1;
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "inspect_circuit", "arguments": {"path": path}}
+        });
+        writeln!(input, "{request}").unwrap();
+        input.flush().unwrap();
+        let response: Value = serde_json::from_str(
+            &receive
+                .recv_timeout(Duration::from_secs(10))
+                .expect("MCP response"),
+        )
+        .unwrap();
+        assert_eq!(response["id"], id);
+        response["result"].clone()
+    };
+
+    let pid = std::process::id();
+    let temp = std::env::temp_dir();
+    let mut inspect_both = |tag: &str, circuit: &Circuit| -> Value {
+        let path = temp.join(format!("cirtam-inspect-ind-{tag}-{pid}.crtm"));
+        fs::write(&path, persistence::encode(circuit).unwrap()).unwrap();
+        let cli_out = Command::new(INSPECTOR).arg(&path).output().unwrap();
+        assert!(
+            cli_out.status.success(),
+            "{tag}: {}",
+            String::from_utf8_lossy(&cli_out.stderr)
+        );
+        let cli: Value = serde_json::from_slice(&cli_out.stdout).unwrap();
+        let mcp = mcp_inspect(&path);
+        let _ = fs::remove_file(&path);
+        assert_eq!(mcp["structuredContent"], cli, "{tag}");
+        let text = mcp["content"][0]["text"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(text).unwrap(), cli, "{tag}");
+
+        // Cross-check CLI/MCP JSON directly against cirtam_core::solver::solve.
+        let (core_readings, core_diagnostics) = match cirtam_core::solver::solve(circuit) {
+            Ok(sol) => (Some(sol.readings), sol.diagnostics),
+            Err(diags) => (None, diags),
+        };
+        assert_eq!(
+            cli["diagnostics"].as_array().unwrap().len(),
+            core_diagnostics.len(),
+            "{tag}: diagnostics length mismatch"
+        );
+        for (json_d, core_d) in cli["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .zip(&core_diagnostics)
+        {
+            assert_eq!(json_d["message"].as_str(), Some(core_d.message.as_str()));
+        }
+        match core_readings {
+            None => assert_eq!(cli["dc_readings"], Value::Null, "{tag}"),
+            Some(readings) => {
+                let arr = cli["dc_readings"].as_array().unwrap();
+                assert_eq!(arr.len(), readings.len(), "{tag}");
+                let opt_finite = |v: Option<f64>| v.filter(|x| x.is_finite());
+                for (idx, (item, reading)) in arr.iter().zip(&readings).enumerate() {
+                    assert_eq!(
+                        item["voltage_volts"].as_f64(),
+                        opt_finite(Some(reading.voltage)),
+                        "{tag} idx {idx} voltage"
+                    );
+                    assert_eq!(
+                        item["current_amps"].as_f64(),
+                        opt_finite(reading.current),
+                        "{tag} idx {idx} current"
+                    );
+                    assert_eq!(
+                        item["power_watts"].as_f64(),
+                        opt_finite(reading.power()),
+                        "{tag} idx {idx} power"
+                    );
+                    if let ComponentParams::Inductor { winding_ohms, .. } =
+                        circuit.components[idx].params
+                    {
+                        assert_eq!(
+                            item["stored_energy_joules"].as_f64(),
+                            opt_finite(reading.inductor_energy),
+                            "{tag} idx {idx} stored_energy"
+                        );
+                        if winding_ohms.is_some() {
+                            assert_eq!(
+                                item["winding_power_watts"].as_f64(),
+                                opt_finite(reading.inductor_winding_power),
+                                "{tag} idx {idx} winding_power"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        cli
+    };
+
+    // 1. Reference Circuit A (ideal 10 mH): stored_energy_joules present, winding_power_watts omitted,
+    //    and non-inductor readings omit both inductor-specific fields.
+    let ideal_a = series_rl(
+        10.0,
+        100.0,
+        ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: None,
+            rated_amperes: None,
+        },
+    );
+    let rep_a = inspect_both("ideal-a", &ideal_a);
+    assert_eq!(rep_a["analysis"], "dc_operating_point");
+    assert_eq!(rep_a["diagnostics"], json!([]));
+    let r_a = rep_a["dc_readings"].as_array().unwrap();
+    for idx in [0, 1, 3] {
+        let obj = r_a[idx].as_object().unwrap();
+        assert!(!obj.contains_key("stored_energy_joules"), "idx {idx}");
+        assert!(!obj.contains_key("winding_power_watts"), "idx {idx}");
+    }
+    near(&r_a[2]["voltage_volts"], 0.0);
+    near(&r_a[2]["current_amps"], 0.1);
+    near(&r_a[2]["power_watts"], 0.0);
+    near(&r_a[2]["stored_energy_joules"], 50e-6);
+    assert!(!r_a[2]
+        .as_object()
+        .unwrap()
+        .contains_key("winding_power_watts"));
+
+    // 2. Explicit 0 Ω winding resistance reports winding_power_watts: 0.0 distinctly from blank.
+    let explicit_zero = series_rl(
+        10.0,
+        100.0,
+        ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: Some(0.0),
+            rated_amperes: None,
+        },
+    );
+    let rep_zero = inspect_both("explicit-zero", &explicit_zero);
+    assert_eq!(rep_zero["diagnostics"], json!([]));
+    let l_zero = &rep_zero["dc_readings"][2];
+    near(&l_zero["stored_energy_joules"], 50e-6);
+    assert_eq!(l_zero["winding_power_watts"].as_f64(), Some(0.0));
+
+    // 3. Reference Circuit B (Rw = 25 Ω): 2 V, 80 mA, 160 mW terminal & winding, 32 µJ energy.
+    let non_ideal_b = series_rl(
+        10.0,
+        100.0,
+        ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: Some(25.0),
+            rated_amperes: None,
+        },
+    );
+    let rep_b = inspect_both("non-ideal-b", &non_ideal_b);
+    assert_eq!(rep_b["diagnostics"], json!([]));
+    let l_b = &rep_b["dc_readings"][2];
+    near(&l_b["voltage_volts"], 2.0);
+    near(&l_b["current_amps"], 0.08);
+    near(&l_b["power_watts"], 0.16);
+    near(&l_b["stored_energy_joules"], 32e-6);
+    near(&l_b["winding_power_watts"], 0.16);
+
+    // 4. Reference Circuit D (rated 50 mA): unclamped 100 mA + serious overcurrent diagnostic.
+    let rated_d = series_rl(
+        10.0,
+        100.0,
+        ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: None,
+            rated_amperes: Some(0.05),
+        },
+    );
+    let rep_d = inspect_both("rated-d", &rated_d);
+    near(&rep_d["dc_readings"][2]["current_amps"], 0.1);
+    near(&rep_d["dc_readings"][2]["stored_energy_joules"], 50e-6);
+    assert!(rep_d["diagnostics"].as_array().unwrap().iter().any(|d| {
+        d["severity"] == "serious"
+            && d["location"] == json!({"kind": "component", "index": 2})
+            && d["message"].as_str().unwrap().contains("exceeds")
+    }));
+
+    // 5. Parallel ideal inductors (undetermined DC branch current): dc_readings is null + diagnostic.
+    let mut par_ideal = ideal_a.clone();
+    let mut l2 = Component::new(Kind::Inductor, Point(12, 0));
+    l2.rotation = 1;
+    par_ideal.components.push(l2);
+    par_ideal.connections.terminals.push(vec![7, 8]);
+    par_ideal.wires.push(Wire(Point(6, -2), Point(12, -2)));
+    par_ideal.wires.push(Wire(Point(6, 2), Point(12, 2)));
+    par_ideal.connections.wires.push([4, 7]);
+    par_ideal.connections.wires.push([5, 8]);
+    let rep_par = inspect_both("parallel-ideal", &par_ideal);
+    assert_eq!(rep_par["dc_readings"], Value::Null);
+    assert!(rep_par["diagnostics"].as_array().unwrap().iter().any(|d| {
+        d["severity"] == "serious"
+            && d["location"] == json!({"kind": "component", "index": 4})
+            && d["message"].as_str().unwrap().contains("closes a loop")
+    }));
+
+    // 6. Derived overflow serializes non-finite power/energy/winding_power as JSON null with diagnostics.
+    let mut ov_v = Component::new(Kind::Voltage, Point(-6, 0));
+    ov_v.rotation = 1;
+    ov_v.params = ComponentParams::Voltage { volts: 1e200 };
+    let mut ov_l = Component::new(Kind::Inductor, Point(6, 0));
+    ov_l.rotation = 1;
+    ov_l.params = ComponentParams::Inductor {
+        henries: 1.0,
+        winding_ohms: Some(1.0),
+        rated_amperes: None,
+    };
+    let mut ov_g = Component::new(Kind::Ground, Point(0, 6));
+    ov_g.rotation = 1;
+    let ov_circuit = Circuit {
+        connections: Connections {
+            terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+            wires: vec![[0, 2], [1, 4], [4, 3]],
+            ..Default::default()
+        },
+        components: vec![ov_v, ov_l, ov_g],
+        wires: vec![
+            Wire(Point(-6, -2), Point(6, -2)),
+            Wire(Point(-6, 2), Point(0, 4)),
+            Wire(Point(0, 4), Point(6, 2)),
+        ],
+    };
+    let rep_ov = inspect_both("overflow", &ov_circuit);
+    let l_ov = &rep_ov["dc_readings"][1];
+    assert_eq!(l_ov["voltage_volts"].as_f64(), Some(1e200));
+    assert_eq!(l_ov["current_amps"].as_f64(), Some(1e200));
+    assert_eq!(l_ov["power_watts"], Value::Null);
+    assert_eq!(l_ov["stored_energy_joules"], Value::Null);
+    assert_eq!(l_ov["winding_power_watts"], Value::Null);
+    let ov_diags = rep_ov["diagnostics"].as_array().unwrap();
+    for needle in ["power", "stored magnetic energy", "winding dissipation"] {
+        assert!(
+            ov_diags.iter().any(|d| {
+                d["severity"] == "serious"
+                    && d["location"] == json!({"kind": "component", "index": 1})
+                    && d["message"].as_str().unwrap().contains(needle)
+            }),
+            "missing {needle}: {ov_diags:?}"
+        );
+    }
+
+    drop(input);
+    assert!(server.wait().unwrap().success());
+    reader.join().unwrap();
+}
+
 fn near(actual: &Value, expected: f64) {
     assert!((actual.as_f64().unwrap() - expected).abs() < 1e-9);
 }

@@ -20,12 +20,13 @@ voltage source. Negative voltage levels are valid and reverse the source
 polarity. An equal initial and final voltage makes the source constant at that
 level.
 
-Store voltage levels in volts and transition time in seconds. In `.crtm` files,
-`value` holds the initial voltage and the `step` object holds `final_volts` and
-`transition_seconds`, as described in the [save format](save-formats.md#circuit-documents).
-The editor entry uses the existing case-sensitive SI prefixes for voltage and
-time, including `p`, `n`, `u`/`µ`/`μ`, `m`, `k`, `M`, and `G`. Validate the
-converted values, not only the typed number.
+Store voltage levels in volts and transition time in seconds. In `.crtm` v3
+files, `params` uses `"kind": "StepVoltage"` with `initial_volts`,
+`final_volts`, and `transition_seconds`, as described in the
+[save format](save-formats.md#circuit-documents). The editor entry uses the
+existing case-sensitive SI prefixes for voltage and time, including `p`, `n`,
+`u`/`µ`/`μ`, `m`, `k`, `M`, and `G`. Validate the converted values, not only
+the typed number.
 
 The editor places a new step voltage source with an initial voltage of `0 V`, a
 final voltage of `10 V`, and a transition time of `0 s`. Details edits the
@@ -106,13 +107,18 @@ then charges toward `10 V`. With `RC = 10 ms`, the analytical capacitor voltage
 one time constant after the step is approximately `6.321 V`.
 
 A nonzero source transition time changes how quickly the source reaches its
-final level. It does not change or replace the capacitor's own starting voltage.
-Since Cirtam 0.0.21, transient runs offer **Start at zero** (default) and
-**Start from DC operating point**. Under DC operating-point initialization at
-`t = 0⁻`, every `StepVoltage` source evaluates to `initial_volts` (even when
-`transition_seconds = 0`), while ideal capacitors act as open circuits. Thus a
-`0 → 10 V` step initializes the capacitor at `0 V`, a `5 → 10 V` step starts at
-`5 V`, and a `10 → 0 V` step discharges from `10 V`. Standalone DC analysis and
-`cirtam-inspect` continue rejecting `StepVoltage` sources unchanged. User-defined
-capacitor starting voltages remain deferred as described in the
-[capacitor specification](capacitor.md).
+final level. It does not change or replace a capacitor's or inductor's own
+starting state. Since Cirtam 0.0.21, transient runs offer **Start at zero**
+(default) and **Start from DC operating point**. Under DC operating-point
+initialization at `t = 0⁻`, every `StepVoltage` source evaluates to
+`initial_volts` (even when `transition_seconds = 0`), while ideal capacitors act
+as open circuits and inductors act as zero-voltage branches (or `winding_ohms`
+when configured, since 0.0.22). Thus a `0 → 10 V` step initializes an RC
+capacitor at `0 V` and an RL inductor at `0 A`, a `5 → 10 V` step starts an RC
+capacitor at `5 V`, and a `10 → 0 V` step discharges a capacitor from `10 V` or
+an inductor from its pre-switch DC current. Standalone DC analysis and
+`cirtam-inspect` continue rejecting `StepVoltage` sources unchanged. Bundled
+step-driven examples include [RC charging](../examples/rc-charge.crtm),
+[RL charging](../examples/rl-charge.crtm), and
+[Series RLC](../examples/rlc-series.crtm). User-defined capacitor or inductor
+starting states remain deferred.

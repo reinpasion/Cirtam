@@ -1,0 +1,104 @@
+{
+  "format": "cirtam",
+  "version": 3,
+  "circuit": {
+    "connections": {
+      "terminals": [
+        [0, 1],
+        [2, 3],
+        [4, 5],
+        [6, 7],
+        [8, 9],
+        [10, 11],
+        [12]
+      ],
+      "wires": [
+        [0, 2],
+        [3, 4],
+        [5, 6],
+        [7, 8],
+        [8, 10],
+        [1, 12],
+        [12, 9],
+        [9, 11]
+      ]
+    },
+    "components": [
+      {
+        "at": [-14, 0],
+        "rotation": 1,
+        "label": "V1",
+        "appearance": {
+          "label_offset": [-0.55, 1.4],
+          "value_offset": [0.55, 3.3]
+        },
+        "params": {
+          "kind": "StepVoltage",
+          "initial_volts": 0.0,
+          "final_volts": 10.0,
+          "transition_seconds": 0.0
+        }
+      },
+      {
+        "at": [-9, -2],
+        "rotation": 0,
+        "label": "R1",
+        "params": {
+          "kind": "Resistor",
+          "ohms": 100.0
+        }
+      },
+      {
+        "at": [-3, -2],
+        "rotation": 0,
+        "label": "L1",
+        "params": {
+          "kind": "Inductor",
+          "henries": 1.0
+        }
+      },
+      {
+        "at": [3, -2],
+        "rotation": 0,
+        "label": "A1",
+        "params": {
+          "kind": "Ammeter"
+        }
+      },
+      {
+        "at": [8, 0],
+        "rotation": 1,
+        "label": "C1",
+        "params": {
+          "kind": "Capacitor",
+          "farads": 0.0001
+        }
+      },
+      {
+        "at": [14, 0],
+        "rotation": 1,
+        "label": "VM1",
+        "params": {
+          "kind": "Voltmeter"
+        }
+      },
+      {
+        "at": [-3, 4],
+        "rotation": 1,
+        "params": {
+          "kind": "Ground"
+        }
+      }
+    ],
+    "wires": [
+      [[-14, -2], [-11, -2]],
+      [[-7, -2], [-5, -2]],
+      [[-1, -2], [1, -2]],
+      [[5, -2], [8, -2]],
+      [[8, -2], [14, -2]],
+      [[-14, 2], [-3, 2]],
+      [[-3, 2], [8, 2]],
+      [[8, 2], [14, 2]]
+    ]
+  }
+}

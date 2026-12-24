@@ -79,6 +79,80 @@ fn desktop_frame_output(
 }
 
 #[test]
+fn independent_text_drags_rotate_and_round_trip_without_rewiring() {
+    use cirtam_core::persistence;
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    let mut part = Component::new(Kind::Resistor, Point(0, 0));
+    part.label = "R1".into();
+    crate::wiring::add_component(&mut editor.circuit, part).unwrap();
+    let original = editor.circuit.clone();
+    assert!(!persistence::encode(&original)
+        .unwrap()
+        .contains("appearance"));
+    let layout = |editor: &mut Editor| {
+        let mut center = Pos2::ZERO;
+        let output = ctx.run(
+            RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))),
+                ..Default::default()
+            },
+            |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    center = ui.available_rect_before_wrap().center();
+                    crate::canvas::show(editor, ui);
+                });
+            },
+        );
+        let bounds = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    eframe::egui::Shape::Text(t) if t.galley.job.text == name => {
+                        Some(Rect::from_min_size(t.pos, t.galley.size()))
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        (center, bounds("R1"), bounds("1 kΩ"))
+    };
+    let (center, label, value) = layout(&mut editor);
+    assert!((value.left() - label.right() - 12.0).abs() < 1.1);
+    let dest = center + vec2(-65.0, -43.0);
+    drag(&ctx, &mut editor, label.center(), dest);
+    let (_, new_label, same_value) = layout(&mut editor);
+    assert!(new_label.center().distance(dest) < 1.1);
+    assert_eq!(same_value, value);
+    assert!(editor.circuit.components[0]
+        .appearance
+        .value_offset
+        .is_none());
+    let other = center + vec2(71.0, 52.0);
+    drag(&ctx, &mut editor, value.center(), other);
+    let (_, l, v) = layout(&mut editor);
+    assert_eq!(l, new_label);
+    assert!(v.center().distance(other) < 1.1);
+    assert_eq!(original.connections, editor.circuit.connections);
+    assert_eq!(original.components[0].at, editor.circuit.components[0].at);
+    let saved = persistence::encode(&editor.circuit).unwrap();
+    assert_eq!(persistence::decode(&saved).unwrap(), editor.circuit);
+    editor.circuit = crate::wiring::transformed(
+        &editor.circuit,
+        &editor.selection,
+        crate::wiring::Transform::Rotate,
+    )
+    .unwrap();
+    let (_, l, v) = layout(&mut editor);
+    assert!(l.center().distance(center + vec2(43.0, -65.0)) < 1.5);
+    assert!(v.center().distance(center + vec2(-52.0, 71.0)) < 1.5);
+    editor.view.zoom_by(2.0);
+    let (_, _, v) = layout(&mut editor);
+    assert!(v.center().distance(center + vec2(-104.0, 142.0)) < 2.0);
+}
+
+#[test]
 fn terminal_numbers_clear_their_nodes_in_all_orientations() {
     let ctx = Context::default();
     let mut editor = Editor::default();
@@ -603,4 +677,182 @@ fn double_click_does_not_join_three_overlapping_nodes() {
     click(&ctx, &mut editor, center);
     assert_eq!(editor.circuit, before);
     assert!(editor.notice.contains("More than two"));
+}
+
+#[test]
+fn inductor_wiring_follows_terminal_identity_through_rotation_move_and_undo() {
+    use cirtam_core::circuit::ComponentParams;
+    use eframe::egui::Key;
+
+    let ctx = Context::default();
+    let mut editor = Editor::default();
+    for x in [-4, 4] {
+        crate::wiring::add_component(
+            &mut editor.circuit,
+            Component::new(Kind::Ground, Point(x + 2, 3)),
+        )
+        .unwrap();
+    }
+    let empty = editor.circuit.clone();
+    editor.tool = Tool::Place {
+        kind: Kind::Inductor,
+        rotation: 0,
+    };
+    let center = desktop_frame(&ctx, &mut editor, vec![]);
+    desktop_click(&ctx, &mut editor, center);
+    desktop_frame(&ctx, &mut editor, vec![key(Key::Escape, Modifiers::NONE)]);
+    assert_eq!(editor.circuit.components[2].kind(), Kind::Inductor);
+    assert_eq!(editor.circuit.components[2].label, "L1");
+    assert_eq!(
+        editor.circuit.components[2].params,
+        ComponentParams::Inductor {
+            henries: 0.01,
+            winding_ohms: None,
+            rated_amperes: None,
+        }
+    );
+    let placed = editor.circuit.clone();
+
+    // Wire each inductor terminal to its own ground symbol.
+    let [first_wire, wired] = [-44.0, 44.0].map(|x| {
+        let terminal = center + vec2(x, 0.0);
+        desktop_click(&ctx, &mut editor, terminal);
+        desktop_click(&ctx, &mut editor, center + vec2(x * 2.0, 66.0));
+        editor.circuit.clone()
+    });
+    let connections = wired.connections.clone();
+    let terminals = &connections.terminals[2];
+    assert_eq!(connections.wires.len(), 2);
+    for (terminal, wire) in terminals.iter().zip(&connections.wires) {
+        assert!(wire.contains(terminal));
+    }
+
+    // Rotate through all four orientations and verify geometry + explicit IDs stay intact.
+    desktop_click(&ctx, &mut editor, center);
+    assert!(editor.selection.contains(&Item::Component(2)));
+    let mut rotations = Vec::new();
+    for expected in [1_u8, 2, 3, 0] {
+        desktop_frame(&ctx, &mut editor, vec![key(Key::R, Modifiers::NONE)]);
+        desktop_frame(
+            &ctx,
+            &mut editor,
+            vec![Event::Key {
+                key: Key::R,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+        );
+        assert_eq!(editor.circuit.components[2].rotation, expected);
+        editor.circuit.validate_geometry().unwrap();
+        assert_eq!(editor.circuit.connections, connections);
+        rotations.push(editor.circuit.clone());
+    }
+
+    // Move by dragging on canvas.
+    desktop_frame(
+        &ctx,
+        &mut editor,
+        vec![Event::PointerMoved(center), button(center, true)],
+    );
+    let moved = center + vec2(110.0, 22.0);
+    desktop_frame(&ctx, &mut editor, vec![Event::PointerMoved(moved)]);
+    desktop_frame(&ctx, &mut editor, vec![button(moved, false)]);
+    assert_eq!(editor.circuit.components[2].at, Point(5, 1));
+    editor.circuit.validate_geometry().unwrap();
+    assert_eq!(editor.circuit.connections, connections);
+
+    // Undo step-by-step back to the empty circuit.
+    let mut expected_history: Vec<&cirtam_core::circuit::Circuit> =
+        rotations.iter().rev().collect();
+    expected_history.extend([&wired, &first_wire, &placed, &empty]);
+    for previous in expected_history {
+        desktop_frame(&ctx, &mut editor, vec![key(Key::Z, Modifiers::COMMAND)]);
+        desktop_frame(
+            &ctx,
+            &mut editor,
+            vec![Event::Key {
+                key: Key::Z,
+                physical_key: None,
+                pressed: false,
+                repeat: false,
+                modifiers: Modifiers::COMMAND,
+            }],
+        );
+        assert_eq!(&editor.circuit, previous);
+    }
+}
+
+#[test]
+fn inductor_coil_symbol_renders_across_rotations_themes_selection_and_zoom() {
+    use eframe::egui::Shape;
+
+    for theme in [eframe::egui::Theme::Light, eframe::egui::Theme::Dark] {
+        let ctx = Context::default();
+        ctx.set_theme(theme);
+        for rotation in 0..4_u8 {
+            for zoom_factor in [0.5_f32, 1.0, 2.2] {
+                let mut editor = Editor::default();
+                editor.view.zoom_by(zoom_factor);
+                let mut inductor = Component::new(Kind::Inductor, Point(0, 0));
+                inductor.rotation = rotation;
+                inductor.label = "L1".into();
+                crate::wiring::add_component(&mut editor.circuit, inductor).unwrap();
+                editor.selection.insert(Item::Component(0));
+
+                let output = ctx.run(
+                    RawInput {
+                        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 300.0))),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        eframe::egui::CentralPanel::default()
+                            .show(ctx, |ui| crate::canvas::show(&mut editor, ui));
+                    },
+                );
+
+                // Verify the 4-arch coil path (49 vertices) is drawn with consistent stroke width
+                // and no fallback source/meter circle encloses the body.
+                let coil_path = output
+                    .shapes
+                    .iter()
+                    .find_map(|clipped| match &clipped.shape {
+                        Shape::Path(path) if path.points.len() == 49 => Some(path),
+                        _ => None,
+                    });
+                let coil_path = coil_path.expect("inductor coil polyline");
+                assert_eq!(coil_path.stroke.width, 1.8);
+                assert!(
+                    !output.shapes.iter().any(|clipped| matches!(
+                        &clipped.shape,
+                        Shape::Circle(circle) if circle.radius > 6.5
+                    )),
+                    "unexpected circular fallback body on inductor"
+                );
+                let text_bounds = |name: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|clipped| match &clipped.shape {
+                            Shape::Text(text) if text.galley.job.text == name => Some(
+                                eframe::egui::Rect::from_min_size(text.pos, text.galley.size()),
+                            ),
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("missing {name}"))
+                };
+                let label = text_bounds("L1");
+                let value = text_bounds("10 mH");
+                let lead = coil_path.points[0];
+                if rotation % 2 == 1 {
+                    assert!(label.left() > lead.x && label.bottom() < value.top());
+                    assert!((label.left() - value.left()).abs() < 1.0);
+                } else {
+                    assert!(label.top() > lead.y && label.right() < value.left());
+                    assert!((label.center().y - value.center().y).abs() < 1.1);
+                }
+            }
+        }
+    }
 }

@@ -2331,4 +2331,340 @@ mod tests {
                 < 1e-12
         );
     }
+
+    fn series_rl_circuit(
+        source_params: ComponentParams,
+        ohms: f64,
+        inductor_params: ComponentParams,
+    ) -> Circuit {
+        use cirtam_core::circuit::{Component, Point, Wire};
+        use cirtam_core::topology::Connections;
+
+        let mut source = Component::new(Kind::Voltage, Point(-6, 0));
+        source.rotation = 1;
+        source.params = source_params;
+        let mut resistor = Component::new(Kind::Resistor, Point(0, -2));
+        resistor.params = ComponentParams::Resistor {
+            ohms,
+            tolerance_percent: None,
+            power_watts: None,
+            actual_ohms: None,
+        };
+        let mut inductor = Component::new(Kind::Inductor, Point(6, 0));
+        inductor.rotation = 1;
+        inductor.label = "L1".into();
+        inductor.params = inductor_params;
+        let mut ground = Component::new(Kind::Ground, Point(0, 6));
+        ground.rotation = 1;
+        Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4, 5], vec![6]],
+                wires: vec![[0, 2], [3, 4], [1, 6], [6, 5]],
+                ..Default::default()
+            },
+            components: vec![source, resistor, inductor, ground],
+            wires: vec![
+                Wire(Point(-6, -2), Point(-2, -2)),
+                Wire(Point(2, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        }
+    }
+
+    #[test]
+    fn inductor_runner_covers_auto_manual_dc_live_edits_discharge_thinning_and_impulses() {
+        use cirtam_core::circuit::{Component, Point, Wire};
+        use cirtam_core::diagnostics::{Location, Severity};
+        use cirtam_core::topology::Connections;
+
+        // 1. Auto resolves RL circuit to Transient; Live transient rejects source edits.
+        let rl_b = series_rl_circuit(
+            ComponentParams::Voltage { volts: 10.0 },
+            100.0,
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: Some(25.0),
+                rated_amperes: None,
+            },
+        );
+        assert_eq!(
+            AnalysisPreference::Auto.resolve(&rl_b),
+            AnalysisKind::Transient
+        );
+
+        let live_transient_settings = Settings {
+            mode: Mode::Live,
+            timestep: 10e-6,
+            unlimited: true,
+            ..Settings::default()
+        };
+        let mut live_t = start_run(rl_b.clone(), &live_transient_settings).unwrap();
+        assert_eq!(live_t.snapshot.analysis, AnalysisKind::Transient);
+        assert!(!live_t.can_edit_sources());
+        assert!(live_t.queue_source(0, 20.0).is_err());
+        await_snapshot(&mut live_t, |s| s.latest.is_some());
+        drop(live_t);
+
+        // 2. Manual Live DC on non-ideal RL supports run-local source editing (10 V -> 20 V).
+        let live_dc_settings = Settings {
+            analysis: AnalysisPreference::DcOperatingPoint,
+            mode: Mode::Live,
+            timestep: 1e-3,
+            unlimited: true,
+            ..Settings::default()
+        };
+        let mut live_dc = start_run(rl_b.clone(), &live_dc_settings).unwrap();
+        assert_eq!(live_dc.snapshot.analysis, AnalysisKind::DcOperatingPoint);
+        assert!(live_dc.can_edit_sources());
+        await_snapshot(&mut live_dc, |s| {
+            s.latest.as_ref().is_some_and(|sample| {
+                (sample.solution.readings[2].current.unwrap() - 0.08).abs() < 1e-12
+            })
+        });
+        live_dc.queue_source(0, 20.0).unwrap();
+        await_snapshot(&mut live_dc, |s| {
+            s.latest.as_ref().is_some_and(|sample| {
+                (sample.solution.readings[2].current.unwrap() - 0.16).abs() < 1e-12
+            })
+        });
+        let updated = live_dc.snapshot.latest.as_ref().unwrap().solution.readings[2];
+        assert!((updated.voltage - 4.0).abs() < 1e-12);
+        assert!((updated.inductor_winding_power.unwrap() - 0.64).abs() < 1e-12);
+        drop(live_dc);
+
+        // 3. Reference Circuit C discharge with shortened final step and late save window:
+        //    save_from controls retention only while inductor history stays identical.
+        let rl_c = series_rl_circuit(
+            ComponentParams::StepVoltage {
+                initial_volts: 10.0,
+                final_volts: 0.0,
+                transition_seconds: 0.0,
+            },
+            100.0,
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: None,
+                rated_amperes: None,
+            },
+        );
+        let run_window = |save_from: f64| {
+            let settings = Settings {
+                transient_init: TransientInitialization::DcOperatingPoint,
+                mode: Mode::Timed,
+                timestep: 10e-6,
+                end: 25e-6,
+                save_from,
+                ..Settings::default()
+            };
+            let mut run = start_run(rl_c.clone(), &settings).unwrap();
+            await_snapshot(&mut run, |s| s.state == State::Completed);
+            run.snapshot.clone()
+        };
+        let full = run_window(0.0);
+        let late = run_window(15e-6);
+        assert_eq!(full.history.len(), 3);
+        assert_eq!(late.history.len(), 2);
+        assert!((full.history[0].solution.readings[2].current.unwrap() - 1.0 / 11.0).abs() < 1e-12);
+        assert!((full.history[0].solution.readings[2].voltage + 100.0 / 11.0).abs() < 1e-12);
+        assert_eq!(
+            full.latest.as_ref().unwrap().solution.readings[2].current,
+            late.latest.as_ref().unwrap().solution.readings[2].current
+        );
+        assert_eq!(
+            full.latest.as_ref().unwrap().solution.readings[2].inductor_energy,
+            late.latest.as_ref().unwrap().solution.readings[2].inductor_energy
+        );
+
+        // 4. Live RL discharge pause and resume preserves inductor current continuity.
+        let live_discharge = Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: Mode::Live,
+            timestep: 10e-6,
+            speed: 1e-4,
+            ..Settings::default()
+        };
+        let mut live = start_run(rl_c.clone(), &live_discharge).unwrap();
+        await_snapshot(&mut live, |s| s.latest.is_some());
+        live.pause();
+        await_snapshot(&mut live, |s| s.state == State::Paused);
+        let paused = live.snapshot.latest.as_ref().unwrap().clone();
+        let paused_i = paused.solution.readings[2].current.unwrap();
+        live.resume();
+        await_snapshot(&mut live, |s| {
+            s.latest
+                .as_ref()
+                .is_some_and(|sample| sample.step > paused.step)
+        });
+        let resumed = live.snapshot.latest.as_ref().unwrap();
+        let expected_resumed = 0.1 * (10.0_f64 / 11.0).powi(resumed.step as i32);
+        assert!((resumed.solution.readings[2].current.unwrap() - expected_resumed).abs() < 1e-12);
+        assert!(resumed.solution.readings[2].current.unwrap() < paused_i);
+        drop(live);
+
+        // 5. Timed RL thinning beyond 4,096 samples keeps cap and final step intact.
+        let thin_settings = Settings {
+            mode: Mode::Timed,
+            timestep: 1e-6,
+            end: 5e-3,
+            ..Settings::default()
+        };
+        let mut thin = start_run(rl_b.clone(), &thin_settings).unwrap();
+        await_snapshot(&mut thin, |s| s.state == State::Completed);
+        assert_eq!(thin.snapshot.retained_count, 5000);
+        assert!(thin.snapshot.history.len() <= TIMED_HISTORY_LIMIT);
+        assert_eq!(thin.snapshot.history.back().unwrap().step, 5000);
+
+        // 6. Parallel ideal inductors reject DC init cleanly with StartError::Initialization.
+        let mut parallel_ideal = series_rl_circuit(
+            ComponentParams::Voltage { volts: 10.0 },
+            100.0,
+            ComponentParams::Inductor {
+                henries: 0.01,
+                winding_ohms: None,
+                rated_amperes: None,
+            },
+        );
+        let mut l2 = Component::new(Kind::Inductor, Point(12, 0));
+        l2.rotation = 1;
+        parallel_ideal.components.push(l2);
+        parallel_ideal.connections.terminals.push(vec![7, 8]);
+        parallel_ideal.wires.push(Wire(Point(6, -2), Point(12, -2)));
+        parallel_ideal.wires.push(Wire(Point(6, 2), Point(12, 2)));
+        parallel_ideal.connections.wires.push([4, 7]);
+        parallel_ideal.connections.wires.push([5, 8]);
+        let bad_init = Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: Mode::Timed,
+            timestep: 10e-6,
+            end: 50e-6,
+            ..Settings::default()
+        };
+        let diags = match start_run(parallel_ideal, &bad_init) {
+            Ok(_) => panic!("parallel ideal inductors must fail DC initialization"),
+            Err(StartError::Initialization(diags)) => diags,
+            Err(other) => panic!("expected initialization error, got {other:?}"),
+        };
+        assert!(diags.iter().any(|d| d.severity == Severity::Serious));
+
+        // 7. Mixed capacitor + inductor circuit solves cleanly under DC init.
+        let mut mixed = rl_b;
+        let mut cap = Component::new(Kind::Capacitor, Point(12, 0));
+        cap.rotation = 1;
+        cap.params = ComponentParams::Capacitor { farads: 1e-6 };
+        mixed.components.push(cap);
+        mixed.connections.terminals.push(vec![7, 8]);
+        mixed.wires.push(Wire(Point(6, -2), Point(12, -2)));
+        mixed.wires.push(Wire(Point(6, 2), Point(12, 2)));
+        mixed.connections.wires.push([4, 7]);
+        mixed.connections.wires.push([5, 8]);
+        let mixed_settings = Settings {
+            transient_init: TransientInitialization::DcOperatingPoint,
+            mode: Mode::Timed,
+            timestep: 10e-6,
+            end: 30e-6,
+            ..Settings::default()
+        };
+        let mut mixed_run = start_run(mixed, &mixed_settings).unwrap();
+        await_snapshot(&mut mixed_run, |s| s.state == State::Completed);
+        let m_latest = mixed_run.snapshot.latest.as_ref().unwrap();
+        assert!((m_latest.solution.readings[2].current.unwrap() - 0.08).abs() < 1e-12);
+        assert!((m_latest.solution.readings[4].voltage - 2.0).abs() < 1e-12);
+
+        // 8. Run-retained impulse warning (I-L cutset under Start at zero) survives multi-step Timed run.
+        let mut isrc = Component::new(Kind::Current, Point(-6, 0));
+        isrc.rotation = 3;
+        isrc.params = ComponentParams::Current { amperes: 2.0 };
+        let mut ind = Component::new(Kind::Inductor, Point(6, 0));
+        ind.rotation = 1;
+        let mut gnd = Component::new(Kind::Ground, Point(0, 6));
+        gnd.rotation = 1;
+        let il_cutset = Circuit {
+            connections: Connections {
+                terminals: vec![vec![0, 1], vec![2, 3], vec![4]],
+                wires: vec![[1, 2], [0, 4], [4, 3]],
+                ..Default::default()
+            },
+            components: vec![isrc, ind, gnd],
+            wires: vec![
+                Wire(Point(-6, -2), Point(6, -2)),
+                Wire(Point(-6, 2), Point(0, 4)),
+                Wire(Point(0, 4), Point(6, 2)),
+            ],
+        };
+        let impulse_settings = Settings {
+            transient_init: TransientInitialization::Zero,
+            mode: Mode::Timed,
+            timestep: 1e-3,
+            end: 5e-3,
+            ..Settings::default()
+        };
+        let mut imp = start_run(il_cutset, &impulse_settings).unwrap();
+        await_snapshot(&mut imp, |s| s.state == State::Completed);
+        let warnings: Vec<_> = imp
+            .snapshot
+            .diagnostics
+            .iter()
+            .filter(|d| {
+                d.severity == Severity::Warning
+                    && d.location == Some(Location::Component(1))
+                    && d.message.contains("cutset")
+                    && d.message.contains("timestep")
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{:?}", imp.snapshot.diagnostics);
+    }
+
+    #[test]
+    fn rl_timed_failure_after_prior_steps_preserves_samples_and_reports_failed_time() {
+        use cirtam_core::diagnostics::Severity;
+
+        // Step 1 (t = 1 s) succeeds with i = 1.5 A; step 2 (t = 2 s) has finite history
+        // voltage (0.8e308 * 1.5 = 1.2e308 V) and succeeds with i = 3.0 A; step 3 (t = 3 s)
+        // overflows history voltage (0.8e308 * 3.0 = 2.4e308 > f64::MAX) and fails cleanly,
+        // retaining steps 1 and 2 intact without recording a failed sample.
+        let extreme_rl = series_rl_circuit(
+            ComponentParams::Voltage { volts: 1.2e308 },
+            1.0,
+            ComponentParams::Inductor {
+                henries: 0.8e308,
+                winding_ohms: None,
+                rated_amperes: None,
+            },
+        );
+        let settings = Settings {
+            mode: Mode::Timed,
+            timestep: 1.0,
+            end: 5.0,
+            ..Settings::default()
+        };
+        let mut run = start_run(extreme_rl, &settings).unwrap();
+        await_snapshot(&mut run, |s| s.state == State::Failed);
+        assert_eq!(run.snapshot.failed_time, Some(3.0));
+        assert_eq!(run.snapshot.history.len(), 2);
+        assert_eq!(run.snapshot.history[0].step, 1);
+        assert_eq!(run.snapshot.history[1].step, 2);
+        assert_eq!(run.snapshot.latest.as_ref().unwrap().step, 2);
+        assert!(
+            (run.snapshot.history[0].solution.readings[2]
+                .current
+                .unwrap()
+                - 1.5)
+                .abs()
+                < 1e-12
+        );
+        assert!(
+            (run.snapshot.latest.as_ref().unwrap().solution.readings[2]
+                .current
+                .unwrap()
+                - 3.0)
+                .abs()
+                < 1e-12
+        );
+        assert!(run
+            .snapshot
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == Severity::Serious));
+    }
 }
